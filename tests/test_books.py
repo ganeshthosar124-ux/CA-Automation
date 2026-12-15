@@ -197,6 +197,8 @@ def hdfc_like_excel(path: Path) -> Path:
         ["07/09/26", "IMPS/556677/CASH DEP", "I9", "07/09/26", None, "10,000.00", "1,22,482.30"],
         [None] * 7,
         ["STATEMENT SUMMARY", None, None, None, None, None, None],
+        ["Opening Balance", "Dr Count", "Cr Count", "Debits", "Credits", "Closing Bal", None],
+        ["1,00,000.00", "3", "2", "7,517.70", "30,000.00", "1,22,482.30", None],
     ]
     pd.DataFrame(rows).to_excel(path, header=False, index=False)
     return path

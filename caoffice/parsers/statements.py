@@ -74,12 +74,25 @@ def parse_amount(value) -> float:
     text = str(value).replace(",", "").replace("₹", "").replace("INR", "").strip()
     if text in {"", "-", "--", "nan", "None"}:
         return 0.0
-    negative = text.startswith("(") and text.endswith(")")
+    negative = (text.startswith("(") and text.endswith(")")) or text.endswith("-")
     match = re.search(r"-?\d+(?:\.\d+)?", text)
     if not match:
         return 0.0
     num = float(match.group())
     return -abs(num) if negative else num
+
+
+_DRCR_SUFFIX = re.compile(r"(?:^|[\d\s.)])(dr|cr)\.?\s*$|^\s*(dr|cr)\b", re.I)
+
+
+def amount_flag(value) -> Optional[str]:
+    """'dr' or 'cr' when an amount carries its own direction, e.g. '5,000.00 Dr' or 'CR 1,200.00'."""
+    if value is None or isinstance(value, (int, float)):
+        return None
+    m = _DRCR_SUFFIX.search(str(value).strip())
+    if not m:
+        return None
+    return (m.group(1) or m.group(2)).lower()
 
 
 def parse_date(value) -> Optional[date]:
@@ -142,13 +155,15 @@ def check_balances(data: StatementData) -> StatementData:
 
 # ---------------------------------------------------------------- Excel / CSV
 HEADER_WORDS = {
-    "date": ("txn date", "transaction date", "tran date", "post date", "posting date", "date"),
+    "date": ("txn date", "transaction date", "tran date", "post date", "posting date", "book date", "trans date",
+             "txn dt", "date"),
     "value_date": ("value date", "value dt", "val date"),
-    "narration": ("narration", "description", "particulars", "remarks", "details", "transaction details"),
-    "debit": ("withdrawal", "debit", "dr amount", "withdrawals", "paid out", "dr"),
-    "credit": ("deposit", "credit", "cr amount", "deposits", "paid in", "cr"),
-    "balance": ("balance", "closing balance", "running balance"),
-    "reference": ("chq", "cheque", "ref", "reference", "utr"),
+    "narration": ("narration", "description", "particulars", "remarks", "details", "transaction details",
+                  "transaction remarks", "transaction description"),
+    "debit": ("withdrawal", "debit", "dr amount", "withdrawals", "paid out", "dr", "debits", "withdrawl"),
+    "credit": ("deposit", "credit", "cr amount", "deposits", "paid in", "cr", "credits"),
+    "balance": ("balance", "closing balance", "running balance", "available balance", "bal"),
+    "reference": ("chq", "cheque", "ref", "reference", "utr", "instrument", "inst no", "transaction id", "txn id"),
     "amount": ("amount", "transaction amount"),
     "drcr": ("dr/cr", "cr/dr", "type", "txn type"),
 }
@@ -234,6 +249,7 @@ def _cell(row, idx):
 
 def rows_to_statement(df: pd.DataFrame, cmap: ColumnMap, pages=None, row_numbers=None) -> StatementData:
     txns: list[Txn] = []
+    joinable = True
     header_cells = [str(c).strip().lower() for c in df.iloc[cmap.header_row].tolist()]
     for r in range(cmap.header_row + 1, len(df)):
         row = df.iloc[r].tolist()
@@ -246,14 +262,20 @@ def rows_to_statement(df: pd.DataFrame, cmap: ColumnMap, pages=None, row_numbers
         if cmap.debit is not None and cmap.credit is not None:
             debit, credit = abs(parse_amount(_cell(row, cmap.debit))), abs(parse_amount(_cell(row, cmap.credit)))
         else:
-            amt = parse_amount(_cell(row, cmap.amount))
-            flag = str(_cell(row, cmap.drcr) or "").lower()
-            is_debit = flag.startswith("d") or (not flag and amt < 0)
+            raw_amt = _cell(row, cmap.amount)
+            amt = parse_amount(raw_amt)
+            flag = str(_cell(row, cmap.drcr) or "").strip().lower() or (amount_flag(raw_amt) or "")
+            is_debit = flag.startswith(("d", "w")) or (not flag and amt < 0)
             debit, credit = (abs(amt), 0.0) if is_debit else (0.0, abs(amt))
         if d is None:
-            if txns and narration and debit == 0 and credit == 0 and _cell(row, cmap.balance) is None:
+            row_text = " ".join(str(c) for c in row if c is not None and not (isinstance(c, float) and pd.isna(c)))
+            if _SUMMARY_ROW.search(row_text):
+                joinable = False          # summary / totals block: never glue it onto the last narration
+                continue
+            if joinable and txns and narration and debit == 0 and credit == 0 and _cell(row, cmap.balance) is None:
                 txns[-1].narration = (txns[-1].narration + " " + narration).strip()
             continue
+        joinable = True
         if debit == 0 and credit == 0:
             continue                                     # opening balance line or a zero row
         raw_bal = _cell(row, cmap.balance)
@@ -265,7 +287,59 @@ def rows_to_statement(df: pd.DataFrame, cmap: ColumnMap, pages=None, row_numbers
         src_row = row_numbers[r] if row_numbers else r + 1
         txns.append(Txn(d, narration, round(debit, 2), round(credit, 2), bal, ref,
                         parse_date(_cell(row, cmap.value_date)), page, src_row))
-    return check_balances(StatementData(txns=txns))
+    opening, closing = printed_balances(df, cmap)
+    return check_balances(StatementData(txns=txns, printed_opening=opening, printed_closing=closing))
+
+
+_SUMMARY_ROW = re.compile(r"statement\s+summary|opening\s+bal|closing\s+bal|\b(grand\s+)?total\b|dr\s+count|"
+                          r"cr\s+count|end\s+of\s+statement|carried\s+forward|brought\s+forward|\bc/f\b|\bb/f\b", re.I)
+_OPEN_LABEL = re.compile(r"\b(opening|op\.?|b/?f|brought\s+forward)\s*(bal(ance)?)?\b", re.I)
+_CLOSE_LABEL = re.compile(r"\b(closing|cl\.?|c/?f|carried\s+forward)\s*(bal(ance)?)\b", re.I)
+_NUM = re.compile(r"-?\(?[\d,]+\.\d{1,2}\)?(\s*(dr|cr))?", re.I)
+
+
+def _num_in(value) -> Optional[float]:
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not _NUM.fullmatch(text.replace("₹", "").replace("INR", "").strip()):
+        return None
+    amt = parse_amount(text)
+    return -abs(amt) if amount_flag(text) == "dr" else amt
+
+
+def printed_balances(df: pd.DataFrame, cmap: ColumnMap) -> tuple[Optional[float], Optional[float]]:
+    """Opening / closing balance printed by the bank, outside the transaction lines. Handles
+    'Opening Balance: 1,00,000.00' on one row and summary blocks with labels above the values.
+    The header row and dated transaction lines are skipped (their 'Closing Balance' is a column name)."""
+    found: dict[str, float] = {}
+    for r in range(len(df)):
+        if r == cmap.header_row:
+            continue
+        row = df.iloc[r].tolist()
+        if r > cmap.header_row and parse_date(_cell(row, cmap.date)) is not None and \
+                any(parse_amount(_cell(row, c)) for c in (cmap.debit, cmap.credit, cmap.amount) if c is not None):
+            continue
+        for c, cell in enumerate(row):
+            if cell is None or (isinstance(cell, float) and pd.isna(cell)):
+                continue
+            text = str(cell)
+            for key, rx in (("open", _OPEN_LABEL), ("close", _CLOSE_LABEL)):
+                if key in found or not rx.search(text):
+                    continue
+                tail = rx.split(text)[-1] if rx.search(text) else ""
+                value = _num_in(tail.strip(" :-=")) if tail.strip(" :-=") else None
+                if value is None:          # the first filled cell to the right, only if it is a number
+                    right = [x for x in row[c + 1:] if x is not None and not (isinstance(x, float) and pd.isna(x))
+                             and str(x).strip()]
+                    value = _num_in(right[0]) if right else None
+                if value is None and r + 1 < len(df):
+                    value = _num_in(df.iloc[r + 1].tolist()[c] if c < df.shape[1] else None)
+                if value is not None:
+                    found[key] = value
+    return found.get("open"), found.get("close")
 
 
 # ---------------------------------------------------------------- PDF / images
@@ -412,31 +486,84 @@ def read_image(data: bytes, media_type: str, llm: LLM) -> StatementData:
 
 
 # ---------------------------------------------------------------- entry point
-def _table(df: pd.DataFrame, llm: Optional[LLM], profile, column_map: Optional[dict]) -> StatementData:
+def header_signature(cells) -> str:
+    """Normalised header row: the same bank export layout gives the same signature for every client."""
+    norm = [re.sub(r"[^a-z]+", "", str(c).lower()) for c in cells if c is not None and not
+            (isinstance(c, float) and pd.isna(c)) and str(c).strip()]
+    return "|".join(norm)
+
+
+def _match_format(df: pd.DataFrame, formats: list[dict]) -> Optional[dict]:
+    if not formats:
+        return None
+    by_sig = {f["signature"]: f for f in formats}
+    for r in range(min(len(df), 60)):
+        f = by_sig.get(header_signature(df.iloc[r].tolist()))
+        if f:
+            cmap = dict(f["column_map"])
+            cmap["header_row"] = r
+            return {"name": f.get("name", ""), "column_map": cmap}
+    return None
+
+
+def _table(df: pd.DataFrame, llm: Optional[LLM], profile, column_map: Optional[dict],
+           formats: Optional[list[dict]] = None) -> StatementData:
     text = " ".join(str(v) for v in df.head(25).fillna("").values.ravel())
     if profile.code == "OTHER":
         from .banks import detect
         profile = detect(text)
     if column_map:
-        out = rows_to_statement(df, ColumnMap(**column_map))
-        out.parser = "saved-column-map"
+        try:
+            out = rows_to_statement(df, ColumnMap(**column_map))
+            out.parser = "saved-column-map"
+            if out.txns:
+                return out
+        except (IndexError, ValueError):
+            pass                       # layout changed since the map was saved: try the other readers
+    learned = _match_format(df, formats or [])
+    if learned:
+        out = rows_to_statement(df, ColumnMap(**learned["column_map"]))
+        out.parser = f"saved-format:{learned['name']}"
         return out
     out = read_table(df, llm, header_words=profile.header_words)
     out.parser = f"table:{profile.code}"
     return out
 
 
+def load_table(raw: bytes, filename: str) -> Optional[pd.DataFrame]:
+    """Any spreadsheet-like statement as a raw grid, decided by the file's CONTENT, not its name:
+    .xlsx/.xlsm (zip), old .xls (OLE, via xlrd), HTML tables saved as .xls (common in Indian net
+    banking), and CSV/TSV/pipe/semicolon text. Returns None for PDFs and images."""
+    head = raw[:8]
+    if head.startswith(b"%PDF") or head.startswith((b"\x89PNG", b"\xff\xd8")):
+        return None
+    if head.startswith(b"PK"):
+        sheets = pd.read_excel(io.BytesIO(raw), header=None, sheet_name=None, engine="openpyxl")
+        return max(sheets.values(), key=len)
+    if head.startswith(b"\xd0\xcf\x11\xe0"):
+        sheets = pd.read_excel(io.BytesIO(raw), header=None, sheet_name=None, engine="xlrd")
+        return max(sheets.values(), key=len)
+    text = raw.decode("utf-8-sig", errors="replace")
+    if re.search(r"<\s*table", text[:200000], re.I):
+        tables = pd.read_html(io.StringIO(text), header=None, flavor="lxml")
+        if tables:
+            df = max(tables, key=len)
+            return pd.DataFrame(df.values.tolist())
+    sample = text[:4096]
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+    except csv.Error:
+        dialect = csv.excel
+    rows = list(csv.reader(io.StringIO(text), dialect))
+    width = max((len(r) for r in rows), default=0)
+    return pd.DataFrame([r + [None] * (width - len(r)) for r in rows])
+
+
 def preview_rows(raw: bytes, filename: str, n: int = 30) -> list[list[str]]:
     """First rows of an Excel/CSV statement, for the column-mapping screen."""
-    suffix = Path(filename).suffix.lower()
-    if suffix in (".xlsx", ".xlsm", ".xls"):
-        sheets = pd.read_excel(io.BytesIO(raw), header=None, sheet_name=None)
-        df = max(sheets.values(), key=len)
-    else:
-        text = raw.decode("utf-8-sig", errors="replace")
-        rows = list(csv.reader(io.StringIO(text)))
-        width = max((len(r) for r in rows), default=0)
-        df = pd.DataFrame([r + [None] * (width - len(r)) for r in rows])
+    df = load_table(raw, filename)
+    if df is None:
+        return []
     return [["" if pd.isna(c) else str(c) for c in df.iloc[i].tolist()] for i in range(min(n, len(df)))]
 def read_statement(path: Path | str, llm: Optional[LLM], passwords: list[str] | None = None) -> StatementData:
     path = Path(path)
@@ -445,30 +572,18 @@ def read_statement(path: Path | str, llm: Optional[LLM], passwords: list[str] | 
 
 def read_statement_bytes(raw: bytes, filename: str, llm: Optional[LLM],
                          passwords: list[str] | None = None, bank_ledger: str = "",
-                         column_map: Optional[dict] = None) -> StatementData:
+                         column_map: Optional[dict] = None, formats: Optional[list[dict]] = None) -> StatementData:
     """Parse a statement held in memory (decrypted files never touch the disk).
     column_map: a map staff saved for this client's bank (generic fallback)."""
     from .banks import detect
 
     suffix = Path(filename).suffix.lower()
     profile = detect("", filename, bank_ledger)
-    if suffix in (".xlsx", ".xlsm", ".xls"):
-        sheets = pd.read_excel(io.BytesIO(raw), header=None, sheet_name=None)
-        df = max(sheets.values(), key=len)
-        return _table(df, llm, profile, column_map)
-    if suffix in (".csv", ".txt"):
-        text = raw.decode("utf-8-sig", errors="replace")
-        # Banks put title lines above the table, so rows have different lengths.
-        sample = text[:4096]
-        try:
-            dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
-        except csv.Error:
-            dialect = csv.excel
-        rows = list(csv.reader(io.StringIO(text), dialect))
-        width = max((len(r) for r in rows), default=0)
-        df = pd.DataFrame([r + [None] * (width - len(r)) for r in rows])
-        return _table(df, llm, profile, column_map)
-    if suffix == ".pdf":
+    if suffix in (".xlsx", ".xlsm", ".xls", ".csv", ".txt", ".htm", ".html") or suffix == "":
+        df = load_table(raw, filename)
+        if df is not None:
+            return _table(df, llm, profile, column_map, formats)
+    if suffix == ".pdf" or raw[:5] == b"%PDF-":
         return read_pdf(raw, llm, passwords or [], None if profile.code == "OTHER" else profile)
     if llm is None:
         raise ValueError("Reading scanned images needs the AI model.")

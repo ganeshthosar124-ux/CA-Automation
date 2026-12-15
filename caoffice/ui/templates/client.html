@@ -53,12 +53,12 @@
 </div>
 <div class="card" style="border-top-left-radius:0">
 {% if tab == 'flags' %}
-<p class="small muted">Audit red flags never stop the books. Close each one with a short reason: it goes into the activity log as a working-paper note.</p>
+<p class="small muted">Audit red flags never stop the books. ALERT = look at it; POTENTIAL ISSUE = likely non-compliance unless explained. None is a confirmed breach until a person checks the bill, payee and PAN. Close each one with a short reason: it goes into the activity log as a working-paper note.</p>
 <table><tr><th>Date</th><th>Narration</th><th class="num">Paid out</th><th class="num">Received</th><th>Ledger</th><th>Red flag</th><th>Close</th></tr>
 {% for f in flag_rows %}<tr class="attn">
 <td>{{ f.txn_date }}</td><td>{{ f.narration }}</td>
 <td class="num">{{ '%.2f'|format(f.debit) if f.debit }}</td><td class="num">{{ '%.2f'|format(f.credit) if f.credit }}</td>
-<td>{{ f.ledger or '' }}</td><td><b>{{ flag_names.get(f.code, f.code) }}</b><br><span class="small">{{ f.detail }}</span></td>
+<td>{{ f.ledger or '' }}</td><td><span class="badge">{{ 'POTENTIAL ISSUE' if f.level == 'potential' else 'ALERT' }}</span> <b>{{ flag_names.get(f.code, f.code) }}</b><br><span class="small">{{ f.detail }}</span></td>
 <td>{% if me.can('prepare') %}<form method="post" action="/client/{{ client.id }}/flags/{{ f.id }}" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
 <input name="reason" size="24" placeholder="Reason (required)" required minlength="5">
 <button name="status" value="resolved" class="secondary">Resolved</button><button name="status" value="dismissed" class="secondary">Not an issue</button></form>{% endif %}</td></tr>

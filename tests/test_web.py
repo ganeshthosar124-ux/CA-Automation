@@ -104,14 +104,17 @@ def test_halted_statement_screens(web):
     web.post(f"/client/1/statements/{sid}/fix", data={"txn_id": tid, "debit": 0, "credit": 50, "balance": 950,
                                                       "reason": "checked PDF", "csrf": token})
     r = web.post(f"/client/1/statements/{sid}/recheck", data={"csrf": token}, follow_redirects=True)
-    assert "Balance check passed" in r.text
+    assert "Still 1 problem" in r.text and "not proven" in r.text      # rows fixed; opening still unproven
+    r = web.post(f"/client/1/statements/{sid}/opening", data={"opening": "1000", "reason": "printed on page 1",
+                                                              "csrf": token}, follow_redirects=True)
+    assert "Opening balance confirmed" in r.text
 
 
 def test_red_flags_tab_and_close(web):
     r = login(web, "ganesh", "Partner2026!x")
     token = csrf_of(r.text)
-    csv = b"Date,Narration,Debit,Credit,Balance\n05/10/2026,CASH WDL,15000,,85000\n"
-    web.post("/client/1/statement", data={"bank_ledger": "HDFC Bank", "csrf": token},
+    csv = b"Opening Balance,100000.00\nDate,Narration,Debit,Credit,Balance\n05/10/2026,CASH WDL,15000,,85000\n"
+    web.post("/client/1/statement", data={"bank_ledger": "ICICI Bank", "csrf": token},
              files={"file": ("cash.csv", csv, "text/csv")}, follow_redirects=True)
     r = web.get("/client/1?tab=flags")
     assert "s.40A(3)" in r.text

@@ -261,6 +261,13 @@ CREATE TABLE IF NOT EXISTS client_query_items (
 );
 
 -- ================================================================ plugins & jobs
+CREATE TABLE IF NOT EXISTS statement_formats (    -- learned bank export layouts, reused for every client
+    id INTEGER PRIMARY KEY,
+    signature TEXT NOT NULL UNIQUE,       -- normalised header row
+    name TEXT NOT NULL,                   -- e.g. 'Saraswat Co-op Bank (Excel)'
+    column_map TEXT NOT NULL,             -- JSON ColumnMap without header_row
+    created_by TEXT, created_at TEXT, uses INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS plugins_installed (
     code TEXT PRIMARY KEY, version TEXT NOT NULL, installed_at TEXT NOT NULL
 );
@@ -283,6 +290,11 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("statements", "tieout_diff", "REAL"),
     ("statements", "tieout_at", "TEXT"),
     ("transactions", "clear_master_id", "TEXT"),
+    # audit fixes (Dec 2026)
+    ("transactions", "paired_with", "INTEGER"),        # other bank's side of an own-account transfer
+    ("statements", "opening_source", "TEXT"),           # printed / previous statement / staff-confirmed
+    ("statements", "duplicates_skipped", "INTEGER"),
+    ("audit_flags", "level", "TEXT"),                  # alert / potential (a person confirms an issue)
 ]
 
 

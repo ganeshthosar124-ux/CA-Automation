@@ -73,6 +73,17 @@ def idem_key(client_id: int, bank_account_id: int, txn_date: str, debit: float, 
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def line_key(client_id: int, bank_account_id: int, txn_date: str, debit: float, credit: float,
+             balance: float | None, occurrence: int) -> str:
+    """Version 2 of the line id. The bank reference is left out on purpose: the same line exported as
+    PDF and as Excel often carries a differently cut reference, which made the old key see it as new.
+    'occurrence' numbers lines that are otherwise identical within one statement (same day, amount and
+    balance; or no balance column at all), so genuine repeats are kept and never silently merged."""
+    raw = "|".join(["v2", str(client_id), str(bank_account_id), txn_date, f"{debit:.2f}", f"{credit:.2f}",
+                    "" if balance is None else f"{balance:.2f}", str(occurrence)])
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 def pdf_passwords(vault: Vault, client: sqlite3.Row) -> list[str]:
     return json.loads(vault.unseal(client["pdf_passwords"]) or "[]")
 
@@ -156,8 +167,11 @@ def parse_document(conn: sqlite3.Connection, vault: Vault, llm: Optional[LLM], d
     cmap_row = conn.execute("SELECT column_map FROM bank_accounts WHERE id = ?", (account_id,)).fetchone()
     passwords = pdf_passwords(vault, client) + ([extra_password] if extra_password else [])
     try:
+        formats = [{"signature": r["signature"], "name": r["name"], "column_map": json.loads(r["column_map"])}
+                   for r in conn.execute("SELECT * FROM statement_formats")]
         data = statements.read_statement_bytes(vault.read(doc["stored_name"]), doc["original_name"], llm, passwords,
-                                               bank_ledger, json.loads(cmap_row[0]) if cmap_row[0] else None)
+                                               bank_ledger, json.loads(cmap_row[0]) if cmap_row[0] else None,
+                                               formats)
     except statements.StatementLocked:
         conn.execute("UPDATE documents SET status = 'needs_password' WHERE id = ?", (document_id,))
         log(conn, actor, "FILE_LOCKED", entity_type="document", entity_id=document_id)
@@ -175,42 +189,122 @@ def parse_document(conn: sqlite3.Connection, vault: Vault, llm: Optional[LLM], d
     return _save_statement(conn, client, document_id, account_id, bank_ledger, data, actor)
 
 
+def previous_closing(conn, account_id: int, period_from: Optional[str], statement_id: Optional[int] = None):
+    """Closing balance of the latest earlier statement of the same bank account that ENDS BEFORE this one
+    starts (overlapping statements are skipped: their lines are de-duplicated instead)."""
+    if not period_from:
+        return None
+    return conn.execute(
+        "SELECT id, closing_balance, period_to FROM statements WHERE bank_account_id = ? AND gate = 'passed' "
+        "AND closing_balance IS NOT NULL AND period_to < ? AND id != ? ORDER BY period_to DESC, id DESC LIMIT 1",
+        (account_id, period_from, statement_id or -1)).fetchone()
+
+
+def _fix_first_direction(txns, anchor: float) -> bool:
+    """If the first line only fits the proven opening balance with debit and credit the other way round
+    (readers that infer direction from the balance cannot know it for line 1), swap it."""
+    from caoffice.parsers.verify import paise
+    if not txns or txns[0].balance is None:
+        return False
+    t = txns[0]
+    a, bal, amt = paise(anchor), paise(t.balance), paise(t.debit or t.credit)
+    if t.debit and a + amt == bal:
+        t.debit, t.credit = 0.0, t.debit
+        return True
+    if t.credit and a - amt == bal:
+        t.credit, t.debit = 0.0, t.credit
+        return True
+    return False
+
+
+def opening_issues(conn, account_id: int, period_from: Optional[str], opening: Optional[float],
+                   printed_opening: Optional[float], statement_id: Optional[int] = None) -> tuple[list, str]:
+    """The balance gate alone cannot prove the FIRST line: with no printed opening balance the opening is
+    worked back from line 1, so a missing first line or a deposit read as a withdrawal would still
+    'balance'. The opening must be anchored on the bank's printed opening, the previous statement's
+    closing, or a figure a person typed from the statement. Returns (issues, source)."""
+    from caoffice.parsers.verify import Issue, paise, rupees
+    if opening is None:
+        return [], ""
+    prev = previous_closing(conn, account_id, period_from, statement_id)
+    issues = []
+    if prev is not None and paise(prev["closing_balance"]) != paise(opening):
+        issues.append(Issue(-1, None, None,
+                            f"Opening balance {rupees(paise(opening))} does not match the closing balance "
+                            f"{rupees(paise(prev['closing_balance']))} of the previous statement (to {prev['period_to']}). "
+                            "A statement or some lines may be missing."))
+        return issues, ""
+    if printed_opening is not None:
+        return [], "printed"
+    if prev is not None:
+        return [], "previous statement"
+    issues.append(Issue(-1, None, None,
+                        f"Opening balance {rupees(paise(opening))} is not proven (the bank did not print one and "
+                        "there is no earlier statement for this account). Type the opening balance printed on "
+                        "the statement, or a partner accepts it."))
+    return issues, ""
+
+
 def _save_statement(conn, client, document_id: int, account_id: int, bank_ledger: str,
                     data: statements.StatementData, actor: str) -> tuple[int, statements.StatementData]:
+    from collections import Counter
+
     client_id = client["id"]
     start, end = data.period
     now = datetime.now().isoformat(timespec="seconds")
+    # Anchor the opening balance (see opening_issues).
+    source = ""
+    if data.passed:
+        prev = previous_closing(conn, account_id, start and start.isoformat())
+        if data.printed_opening is None and prev is not None and data.opening_balance is not None \
+                and abs(prev["closing_balance"] - data.opening_balance) >= 0.005 \
+                and _fix_first_direction(data.txns, prev["closing_balance"]):
+            statements.check_balances(data)
+            data.balance_check += " (first line's debit/credit set from the previous statement's closing)"
+        extra, source = opening_issues(conn, account_id, start and start.isoformat(), data.opening_balance,
+                                       data.printed_opening)
+        if extra:
+            data.issues.extend(extra)
+            data.problems.extend(i.problem for i in extra)
+            data.balance_check = f"HALTED: {extra[0].problem}"
     gate = "passed" if data.passed else "halted"
     statement_id = conn.execute(
         """INSERT INTO statements (client_id, document_id, bank_account_id, bank_ledger, parser, period_from, period_to,
                opening_balance, closing_balance, printed_opening, printed_closing, total_debits, total_credits,
-               balance_check, gate, uploaded_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               balance_check, gate, uploaded_at, opening_source)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (client_id, document_id, account_id, bank_ledger, data.parser, start and start.isoformat(),
          end and end.isoformat(), data.opening_balance, data.closing_balance, data.printed_opening, data.printed_closing,
          round(sum(t.debit for t in data.txns), 2), round(sum(t.credit for t in data.txns), 2),
-         data.balance_check, gate, now)).lastrowid
+         data.balance_check, gate, now, source or None)).lastrowid
     conn.execute("UPDATE documents SET status = ? WHERE id = ?", ("parsed" if gate == "passed" else "halted", document_id))
     added = 0
-    ids: list[Optional[int]] = []
+    seen: Counter = Counter()
     for t in data.txns:
         d = t.txn_date.isoformat()
-        key = idem_key(client_id, account_id, d, t.debit, t.credit, t.reference, t.balance)
-        cur = conn.execute(
-            """INSERT OR IGNORE INTO transactions (statement_id, client_id, fy_id, bank_account_id, txn_date, value_date,
+        ident = (d, round(t.debit, 2), round(t.credit, 2), None if t.balance is None else round(t.balance, 2))
+        seen[ident] += 1
+        key = line_key(client_id, account_id, d, t.debit, t.credit, t.balance, seen[ident])
+        legacy = idem_key(client_id, account_id, d, t.debit, t.credit, t.reference, t.balance)
+        if conn.execute("SELECT 1 FROM transactions WHERE idem_key IN (?, ?)", (key, legacy)).fetchone():
+            continue                      # already taken from an earlier (overlapping) statement
+        conn.execute(
+            """INSERT INTO transactions (statement_id, client_id, fy_id, bank_account_id, txn_date, value_date,
                    narration, reference, debit, credit, balance, source_page, source_row, idem_key, status, prepared_by)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (statement_id, client_id, financial_year_for(conn, client_id, t.txn_date), account_id, d,
              t.value_date and t.value_date.isoformat(), t.narration, t.reference, t.debit, t.credit, t.balance,
              t.source_page, t.source_row, key, "needs_review" if gate == "passed" else "halted", actor))
-        added += cur.rowcount
-        ids.append(cur.lastrowid if cur.rowcount else None)
+        added += 1
+    skipped = len(data.txns) - added
+    conn.execute("UPDATE statements SET duplicates_skipped = ? WHERE id = ?", (skipped, statement_id))
     for issue in data.issues:
         conn.execute("INSERT INTO statement_issues (statement_id, source_page, source_row, problem) VALUES (?, ?, ?, ?)",
                      (statement_id, issue.source_page, issue.source_row, issue.problem))
     log(conn, actor, "STATEMENT_READ", entity_type="statement", entity_id=statement_id, detail=
         {"client_id": client_id, "document_id": document_id, "parser": data.parser, "rows": len(data.txns),
-         "new": added, "gate": gate, "issues": len(data.issues)})
+         "new": added, "already_imported": skipped, "gate": gate, "issues": len(data.issues),
+         "opening_source": source})
     return statement_id, data
 
 
@@ -231,7 +325,12 @@ def fix_row(conn: sqlite3.Connection, txn_id: int, debit: float, credit: float, 
     if r is None or r["status"] != "halted":
         raise ValueError("Only lines of a halted statement can be corrected here.")
     old = {"debit": r["debit"], "credit": r["credit"], "balance": r["balance"]}
-    key = idem_key(r["client_id"], r["bank_account_id"], r["txn_date"], debit, credit, r["reference"], balance)
+    same = conn.execute("SELECT COUNT(*) FROM transactions WHERE statement_id = ? AND id < ? AND txn_date = ? "
+                        "AND round(debit, 2) = ? AND round(credit, 2) = ? AND round(balance, 2) = ?",
+                        (r["statement_id"], txn_id, r["txn_date"], round(debit, 2), round(credit, 2),
+                         round(balance, 2))).fetchone()[0]
+    key = line_key(r["client_id"], r["bank_account_id"], r["txn_date"], round(debit, 2), round(credit, 2),
+                   round(balance, 2), same + 1)
     conn.execute("UPDATE transactions SET debit = ?, credit = ?, balance = ?, idem_key = ? WHERE id = ?",
                  (round(debit, 2), round(credit, 2), round(balance, 2), key, txn_id))
     log(conn, actor, "ROW_FIX", entity_type="transaction", entity_id=txn_id, old=old,
@@ -256,6 +355,11 @@ def recheck_statement(conn: sqlite3.Connection, statement_id: int, actor: str) -
                  "WHERE id = ?", (opening, closing, round(sum(r.debit for r in rows), 2),
                                   round(sum(r.credit for r in rows), 2), statement_id))
     issues = verify(rows, opening, closing)
+    if not issues:
+        extra, source = opening_issues(conn, st["bank_account_id"], st["period_from"], opening, st["printed_opening"],
+                                       statement_id)
+        issues += extra
+        conn.execute("UPDATE statements SET opening_source = ? WHERE id = ?", (source or None, statement_id))
     conn.execute("UPDATE statement_issues SET resolved_by = ?, resolved_at = ? WHERE statement_id = ? AND resolved_at IS NULL",
                  (actor, datetime.now().isoformat(timespec="seconds"), statement_id))
     for i in issues:
@@ -266,6 +370,31 @@ def recheck_statement(conn: sqlite3.Connection, statement_id: int, actor: str) -
     log(conn, actor, "STATEMENT_RECHECK", entity_type="statement", entity_id=statement_id,
         new={"issues": len(issues)})
     return issues
+
+
+def set_opening(conn: sqlite3.Connection, statement_id: int, opening: float, actor: str, reason: str) -> list:
+    """Staff type the opening balance printed on the statement. If line 1 only fits it with debit and
+    credit the other way round, line 1 is corrected (logged). Then the gate runs again."""
+    from caoffice.parsers.verify import paise
+    if len(reason.strip()) < 5:
+        raise ValueError("Say where the figure comes from (e.g. 'printed on page 1').")
+    st = conn.execute("SELECT * FROM statements WHERE id = ?", (statement_id,)).fetchone()
+    if st is None or st["gate"] != "halted":
+        raise ValueError("Only a statement on hold can be changed here.")
+    conn.execute("UPDATE statements SET printed_opening = ? WHERE id = ?", (round(opening, 2), statement_id))
+    log(conn, actor, "OPENING_SET", entity_type="statement", entity_id=statement_id,
+        old=st["printed_opening"], new=round(opening, 2), reason=reason)
+    first = conn.execute("SELECT * FROM transactions WHERE statement_id = ? ORDER BY id LIMIT 1",
+                         (statement_id,)).fetchone()
+    if first is not None and first["balance"] is not None:
+        rows = statement_rows(conn, statement_id)
+        if _fix_first_direction(rows, opening):
+            t = rows[0]
+            conn.execute("UPDATE transactions SET debit = ?, credit = ? WHERE id = ?", (t.debit, t.credit, first["id"]))
+            log(conn, actor, "ROW_FIX", entity_type="transaction", entity_id=first["id"],
+                old={"debit": first["debit"], "credit": first["credit"]}, new={"debit": t.debit, "credit": t.credit},
+                reason="debit/credit of line 1 set from the confirmed opening balance")
+    return recheck_statement(conn, statement_id, actor)
 
 
 def accept_statement(conn: sqlite3.Connection, statement_id: int, user, reason: str) -> None:
@@ -285,8 +414,19 @@ def _release(conn, statement_id: int, check: str) -> None:
                  (statement_id,))
 
 
-def save_column_map(conn: sqlite3.Connection, client_id: int, bank_ledger: str, cmap: dict, actor: str) -> None:
+def save_column_map(conn: sqlite3.Connection, client_id: int, bank_ledger: str, cmap: dict, actor: str,
+                    header_cells: Optional[list] = None, format_name: str = "") -> None:
     statements.ColumnMap(**cmap)          # validates
+    if header_cells:
+        sig = statements.header_signature(header_cells)
+        if sig:
+            layout = {k: v for k, v in cmap.items() if k != "header_row"}
+            conn.execute("INSERT INTO statement_formats (signature, name, column_map, created_by, created_at) "
+                         "VALUES (?, ?, ?, ?, ?) ON CONFLICT (signature) DO UPDATE SET column_map = excluded.column_map",
+                         (sig, format_name or bank_ledger, json.dumps(layout), actor,
+                          datetime.now().isoformat(timespec="seconds")))
+            log(conn, actor, "FORMAT_LEARNED", entity_type="statement_format", entity_id=sig[:60],
+                new={"name": format_name or bank_ledger, "map": layout})
     account_id = bank_account_for(conn, client_id, bank_ledger)
     old = conn.execute("SELECT column_map FROM bank_accounts WHERE id = ?", (account_id,)).fetchone()[0]
     conn.execute("UPDATE bank_accounts SET column_map = ? WHERE id = ?", (json.dumps(cmap), account_id))
@@ -435,7 +575,19 @@ def post_approved(conn: sqlite3.Connection, tally: TallyClient, client_id: int, 
     already = _index_by_tag(tally, company, days)
     now = datetime.now().isoformat(timespec="seconds")
     sent: list[int] = []
+    pairs = transfer_pairs(conn, client_id, rows)
     for r in rows:
+        partner_line = pairs.get(r["id"])
+        if partner_line is not None:
+            # Own-account transfer: the other bank's line carries the one Contra voucher.
+            conn.execute("UPDATE transactions SET status = 'posted', paired_with = ?, posted_at = ?, "
+                         "tally_result = ? WHERE id = ?",
+                         (partner_line, now, f"Transfer: one Contra voucher is posted from line {partner_line}",
+                          r["id"]))
+            log(conn, actor, "TRANSFER_PAIRED", entity_type="transaction", entity_id=r["id"],
+                new={"paired_with": partner_line})
+            conn.commit()
+            continue
         tag = voucher_tag(r)
         if tag in already:          # in Tally from an earlier run that stopped half-way: never post twice
             tv = already[tag]
@@ -450,6 +602,7 @@ def post_approved(conn: sqlite3.Connection, tally: TallyClient, client_id: int, 
                          "posted_at = ? WHERE id = ?", (str(result.last_vch_id or ""), now, r["id"]))
             total.created += result.created or 1
             sent.append(r["id"])
+            conn.commit()          # each voucher Tally accepted is recorded at once (crash-safe, frees the lock)
         else:
             msg = "; ".join(result.messages) or "rejected by Tally"
             conn.execute("UPDATE transactions SET tally_result = ? WHERE id = ?", (msg, r["id"]))
@@ -487,6 +640,35 @@ def post_approved(conn: sqlite3.Connection, tally: TallyClient, client_id: int, 
                 f"Tie-out: {t['bank_ledger']} in Tally on {t['date']} is Rs {t['tally']:,.2f}, the statement says "
                 f"Rs {t['statement']:,.2f} (difference Rs {t['diff']:,.2f}). Check opening balance and other entries.")
     return total
+
+
+def transfer_pairs(conn: sqlite3.Connection, client_id: int, rows) -> dict[int, int]:
+    """Money moved between two of the client's own bank accounts appears on BOTH statements. Posting
+    both lines would enter the transfer twice. For each Contra line whose counter ledger is another bank
+    account of this client, find the matching opposite line (same amount, within 5 days, booked against
+    this bank). Returns {line_to_skip: line_that_posts}; the withdrawal side posts the voucher."""
+    skip: dict[int, int] = {}
+    banks = {r[0] for r in conn.execute("SELECT tally_ledger FROM bank_accounts WHERE client_id = ?", (client_id,))}
+    for r in rows:
+        if r["id"] in skip or r["ledger"] not in banks or r["ledger"] == r["bank_ledger"]:
+            continue
+        other = conn.execute(
+            """SELECT t.id, t.status, t.debit FROM transactions t JOIN statements s ON s.id = t.statement_id
+               WHERE t.client_id = ? AND s.bank_ledger = ? AND t.ledger = ? AND round(t.debit, 2) = ?
+                 AND round(t.credit, 2) = ? AND abs(julianday(t.txn_date) - julianday(?)) <= 5
+                 AND t.status IN ('approved', 'posted') AND t.paired_with IS NULL AND t.id != ?
+               ORDER BY abs(julianday(t.txn_date) - julianday(?)), t.id LIMIT 1""",
+            (client_id, r["ledger"], r["bank_ledger"], round(r["credit"], 2), round(r["debit"], 2),
+             r["txn_date"], r["id"], r["txn_date"])).fetchone()
+        if other is None or other["id"] in skip or r["id"] in skip.values():
+            continue
+        if other["status"] == "posted":
+            skip[r["id"]] = other["id"]                  # its voucher is already in Tally
+        elif r["debit"]:
+            skip[other["id"]] = r["id"]                  # this (withdrawal) side posts
+        else:
+            skip[r["id"]] = other["id"]
+    return skip
 
 
 def tie_out(conn: sqlite3.Connection, tally: TallyClient, statement_id: int, actor: str = "system") -> dict | None:
@@ -580,10 +762,16 @@ def clear_suspense(conn: sqlite3.Connection, tally: TallyClient, client_id: int,
             name, _, group = target[5:].rpartition(" [")
             new_ledgers[name.strip()] = group.rstrip("]").strip()
     plan = []
+    cash_bank = {l.name for l in cached_ledgers(conn, client_id) if l.parent.lower() in classify.BANK_GROUPS}
     for r in rows:
         target = r["resolved_ledger"] or ""
         if target.startswith("NEW: "):
             target = target[5:].rpartition(" [")[0].strip()
+        if target in cash_bank:
+            total.errors += 1
+            total.messages.append(f"Line {r['id']}: '{target}' is a cash/bank ledger. Tally does not accept it in a "
+                                  "Journal; alter the original voucher in Tally (or post a Contra), then mark it done.")
+            continue
         v = suspense.clearing_journal(r, target)
         v.narration = f"{v.narration[:480]} {voucher_tag(r, '-C')}"
         v.remote_id = f"caoffice:{company}:{r['idem_key'] or r['id']}:clear"
@@ -646,6 +834,7 @@ def clear_suspense(conn: sqlite3.Connection, tally: TallyClient, client_id: int,
                                       source="client_reply", actor=actor)
         log(conn, actor, "SUSPENSE_CLEAR", entity_type="transaction", entity_id=txn_id,
             old=settings.suspense_ledger, new=target, detail={"remember_rule": remember, "tally_master_id": master_id})
+        conn.commit()
     for (qid,) in conn.execute("SELECT DISTINCT q.id FROM client_queries q JOIN client_query_items i ON i.query_id = q.id "
                                "WHERE q.client_id = ? AND q.status = 'answered'", (client_id,)).fetchall():
         left = conn.execute("SELECT COUNT(*) FROM client_query_items i JOIN transactions t ON t.id = i.transaction_id "

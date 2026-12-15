@@ -108,7 +108,8 @@ def test_rcm_personal_emi_capex_duplicate():
 def test_flags_saved_and_closed_with_reason(tmp_path, vault):
     conn = db.connect(tmp_path / "t.db")
     cid = workflow.add_client(conn, vault, f"C{uuid.uuid4().hex[:6]}", "X")
-    csv = ("Date,Narration,Debit,Credit,Balance\n"
+    csv = ("Opening Balance,100000.00\n"
+           "Date,Narration,Debit,Credit,Balance\n"
            "01/09/2026,CASH WDL,15000,,85000\n"
            "02/09/2026,NEFT VINOD RENT,60000,,25000\n").encode()
     conn.execute("INSERT INTO ledgers (client_id, name, parent) VALUES (?, 'HDFC Bank', 'Bank Accounts')", (cid,))

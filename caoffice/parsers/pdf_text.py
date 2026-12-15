@@ -20,6 +20,8 @@ TAIL = re.compile(rf"(?:(\S+)\s+)?(\d{{2}}[/-]\d{{2}}[/-]\d{{2,4}})\s+({AMT})\s+
 TAIL_NO_VALUE_DATE = re.compile(rf"\s({AMT})\s+({AMT})(?:\s*(Cr|Dr))?\s*$", re.I)
 PAGE_END = re.compile(r"^(Page No\s*\.?\s*:|STATEMENT SUMMARY)", re.I)
 HEADER = re.compile(r"^Date\s+(Narration|Description|Particulars)", re.I)
+OPENING_TEXT = re.compile(rf"(?:opening|op\.?)[ \t]*bal(?:ance)?\.?[ \t]*(?:as[ \t]+on[ \t]+[^ \t\n]+)?[ \t]*[:=]?[ \t]*(?:rs\.?|inr|₹)?[ \t]*({AMT})[ \t]*(Cr|Dr)?", re.I)
+CLOSING_TEXT = re.compile(rf"(?:closing|cl\.?)[ \t]*bal(?:ance)?\.?[ \t]*(?:as[ \t]+on[ \t]+[^ \t\n]+)?[ \t]*[:=]?[ \t]*(?:rs\.?|inr|₹)?[ \t]*({AMT})[ \t]*(Cr|Dr)?", re.I)
 SUMMARY = re.compile(rf"({AMT})\s+(\d+)\s+(\d+)\s+({AMT})\s+({AMT})\s+({AMT})")
 
 
@@ -100,6 +102,17 @@ def parse_text_pdf(pdf_bytes: bytes) -> Optional[StatementData]:
     # Decide debit/credit from the balance movement.
     txns: list[Txn] = []
     opening = parse_amount(summary[0]) if summary else None
+    closing_printed = None
+    if opening is None:
+        # "Opening Balance : 1,00,000.00 Cr" printed above the table (most banks). Without it the first
+        # line's direction cannot be proven here; the workflow then asks staff to confirm the opening.
+        full = "\n".join(pages)
+        m = OPENING_TEXT.search(full)
+        if m:
+            opening = parse_amount(m.group(1)) * (-1 if (m.group(2) or "").lower() == "dr" else 1)
+        m = CLOSING_TEXT.search(full)
+        if m:
+            closing_printed = parse_amount(m.group(1)) * (-1 if (m.group(2) or "").lower() == "dr" else 1)
     prev = opening
     for i, (d, narration, amount, bal, ref, vd, page_no, row_no) in enumerate(rows):
         if prev is None:  # no opening balance printed: first row's direction cannot be proven
@@ -112,6 +125,8 @@ def parse_text_pdf(pdf_bytes: bytes) -> Optional[StatementData]:
     data = StatementData(txns=txns, parser="text-pdf")
     if summary:
         data.printed_opening, data.printed_closing = parse_amount(summary[0]), parse_amount(summary[5])
+    else:
+        data.printed_opening, data.printed_closing = opening, closing_printed
     data = check_balances(data)
     if summary:
         _open, dr_n, cr_n, debits, credits, closing = summary

@@ -453,6 +453,7 @@ def sync(cid: int, ctx: Ctx = Depends(require("prepare"))):
 
 @app.post("/client/{cid}/learn")
 def learn(cid: int, bank_ledger: str = Form(...), months: int = Form(12), ctx: Ctx = Depends(require("prepare"))):
+    check_client(ctx, cid)
     try:
         with session() as conn:
             n = workflow.learn_history(conn, tally(), cid, bank_ledger, months, actor=ctx.actor)
@@ -481,6 +482,9 @@ async def upload_statement(cid: int, bank_ledger: str = Form(...), file: UploadF
         except workflow.DocumentFailed as exc:
             return flash(f"/client/{cid}", f"Could not read the statement: {exc}. If it is Excel/CSV, use "
                                            "'Map columns' under 'Files waiting'.")
+    # A new connection: the file is saved and committed first, so the database is not locked for
+    # other staff while the local AI works through the lines.
+    with session() as conn:
         counts = workflow.classify_statement(conn, _llm_or_none(), sid, actor=ctx.actor)
     msg = _statement_msg(data)
     if data.passed:
@@ -707,7 +711,11 @@ async def map_columns(request: Request, cid: int, did: int, ctx: Ctx = Depends(r
         if doc is None:
             raise HTTPException(404)
         try:
-            workflow.save_column_map(conn, cid, doc["bank_ledger"], cmap, ctx.actor)
+            from ..parsers.statements import preview_rows
+            grid = preview_rows(vault().read(doc["stored_name"]), doc["original_name"], n=cmap["header_row"] + 1)
+            header = grid[cmap["header_row"]] if len(grid) > cmap["header_row"] else None
+            workflow.save_column_map(conn, cid, doc["bank_ledger"], cmap, ctx.actor, header,
+                                     str(form.get("format_name", "")).strip()[:80])
         except Exception as exc:
             return flash(f"/client/{cid}/documents/{did}/map", f"Map not valid: {exc}")
         try:
@@ -746,6 +754,23 @@ def statement_fix(cid: int, sid: int, txn_id: int = Form(...), debit: float = Fo
         except ValueError as exc:
             return flash(f"/client/{cid}/statements/{sid}", str(exc))
     return flash(f"/client/{cid}/statements/{sid}", "Line corrected. Click 'Check again'.")
+
+
+@app.post("/client/{cid}/statements/{sid}/opening")
+def statement_opening(cid: int, sid: int, opening: float = Form(...), reason: str = Form(...),
+                      ctx: Ctx = Depends(require("prepare"))):
+    check_client(ctx, cid)
+    with session() as conn:
+        own_statement(conn, cid, sid)
+        try:
+            issues = workflow.set_opening(conn, sid, opening, ctx.actor, reason)
+        except ValueError as exc:
+            return flash(f"/client/{cid}/statements/{sid}", str(exc))
+    if issues:
+        return flash(f"/client/{cid}/statements/{sid}", f"Opening saved. Still {len(issues)} problem(s).")
+    with session() as conn:
+        workflow.classify_statement(conn, _llm_or_none(), sid, actor=ctx.actor)
+    return flash(f"/client/{cid}", "Opening balance confirmed and the balance check passed.")
 
 
 @app.post("/client/{cid}/statements/{sid}/recheck")

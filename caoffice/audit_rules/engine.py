@@ -3,9 +3,14 @@
 Flags never block bookkeeping. They are working-paper notes that a reviewer closes ("resolved") or
 dismisses with a written reason, both written to the activity log.
 
-Thresholds are the Income-tax Act, 1961 limits as amended by the Finance Act 2025 (in force from
-1 April 2025). The Income-tax Act, 2025 takes over from tax year 2026-27 with renumbered sections.
-Section names are kept here because staff know them; change the THRESHOLDS table if the law moves.
+Thresholds checked (Dec 2026) against the Income-tax Act, 2025 (in force from 1 April 2026), which
+re-enacts the 1961 limits under new numbers: 40A(3) -> s.36(4)/(6); 269SS -> s.185; 269ST -> s.186;
+269T -> s.188; TDS -> s.393 tables (194C = T6(i), 194J = T6(iii), 194I = T2(ii), 194H = T1(ii),
+194A = T5, 194T = s.393(3) T7). The Finance Act 2026 did not change these limits. Both numbers are
+shown to staff. Change the THRESHOLDS table if the law moves.
+
+Every flag is an ALERT or a POTENTIAL non-compliance, never a confirmed breach: a bank statement does
+not show who was finally paid, the bill, or the PAN. A person confirms or dismisses each one.
 """
 from __future__ import annotations
 
@@ -27,15 +32,17 @@ THRESHOLDS = {
     "tds_194i_per_month": 50_000,         # rent (Finance Act 2025: per month or part of a month)
     "tds_194h_aggregate": 20_000,         # commission / brokerage (Finance Act 2025)
     "tds_194a_aggregate": 10_000,         # interest other than bank/co-op/post office (Finance Act 2025)
+    "tds_194t_aggregate": 20_000,         # partner's salary/remuneration/interest/commission (from 1 Apr 2025)
     "capex": 25_000,                      # single outflow to an equipment/furniture vendor
     "duplicate_days": 7,
 }
 
 FLAG_NAMES = {
-    "FLAG_CASH_40A3": "Cash payment over the s.40A(3) limit in a day",
-    "FLAG_269SS_269T": "Loan/deposit in cash or other than account-payee (s.269SS/269T)",
-    "FLAG_269ST": "Cash received of Rs 2 lakh or more in a day (s.269ST)",
-    "FLAG_TDS_CHECK": "Check TDS deduction (and s.40(a)(ia) disallowance)",
+    "FLAG_CASH_40A3": "Cash payment over the s.40A(3) limit in a day [ITA 2025 s.36(4)]",
+    "FLAG_269SS_269T": "Loan/deposit in cash or other than account-payee (s.269SS/269T) [ITA 2025 s.185/188]",
+    "FLAG_269ST": "Cash received of Rs 2 lakh or more in a day (s.269ST) [ITA 2025 s.186]",
+    "FLAG_TDS_CHECK": "Check TDS deduction (and s.40(a)(ia) disallowance) [ITA 2025 s.393]",
+    "FLAG_TDS_194T": "Payment to a partner: TDS under s.194T [ITA 2025 s.393(3)]",
     "FLAG_GST_RCM": "Check GST reverse charge",
     "FLAG_DRAWINGS_PERSONAL": "Looks like a personal expense through the business account",
     "FLAG_DUPLICATE_TXN": "Possible duplicate entry",
@@ -65,7 +72,14 @@ TDS_PATTERNS = {
     "194A interest": (_rx("interest"), "tds_194a_aggregate", "year"),
 }
 NOT_TDS = _rx("bank charges", "int\\.?\\s*coll", "interest on fd", "sb interest", "int\\.?pd", "credit interest",
-              "gst", "tds paid", "challan")
+              "gst", "tds paid", "challan",
+              # interest the bank itself debits on a loan / OD / CC: no TDS on interest paid to a bank
+              "loan interest", "int\\.?\\s*debit", "interest debit", "od interest", "cc interest", "interest charged",
+              "int\\.?\\s*on\\s*(od|cc|loan)", "int\\s+recovered")
+PARTNER_PAY = _rx("partner remuneration", "partner salary", "partners salary", "partner's salary", "interest on capital",
+                  "partner interest", "remuneration to partner", "partner commission")
+RENT = _rx("rent", "rental", "lease rent", "premises")
+SMALL_DEDUCTORS = {"individual", "proprietorship", "huf"}
 RCM = _rx("gta", "goods transport", "freight", "transporter", "lorry", "roadways", "advocate", "legal", "lawyer",
           "law firm", "security services", "security agency", "guard", "sponsorship", "sponsor", "sitting fee",
           "director fee")
@@ -85,13 +99,18 @@ class Flag:
     transaction_id: int
     code: str
     detail: str
+    level: str = "alert"        # alert = look at it; potential = likely non-compliance unless explained
+
+
+POTENTIAL = {"FLAG_269ST", "FLAG_TDS_CHECK", "FLAG_TDS_194T"}
 
 
 def _fy_start(d: date) -> date:
     return date(d.year if d.month >= 4 else d.year - 1, 4, 1)
 
 
-def evaluate(rows: list[dict], history: list[dict] | None = None) -> list[Flag]:
+def evaluate(rows: list[dict], history: list[dict] | None = None, entity_type: str = "",
+             gst_registered: bool = True) -> list[Flag]:
     """rows: the lines to check (dicts with id, txn_date, narration, debit, credit, ledger).
     history: earlier lines of the same client in the same financial year, for yearly aggregates
     and duplicate checks. Returns flags for `rows` only."""
@@ -104,9 +123,9 @@ def evaluate(rows: list[dict], history: list[dict] | None = None) -> list[Flag]:
     def text(r) -> str:
         return f"{r['narration']} {r.get('ledger') or ''}"
 
-    def add(r, code, detail):
+    def add(r, code, detail, level=None):
         if r["id"] in check_ids:
-            flags.append(Flag(r["id"], code, detail))
+            flags.append(Flag(r["id"], code, detail, level or ("potential" if code in POTENTIAL else "alert")))
 
     # ---- cash per day: 40A(3) and 269ST
     cash_out_day: dict[str, list[dict]] = defaultdict(list)
@@ -136,15 +155,19 @@ def evaluate(rows: list[dict], history: list[dict] | None = None) -> list[Flag]:
         is_cash = (CASH_IN.search(r["narration"]) if r["credit"] else CASH_OUT.search(r["narration"]))
         if amount >= T["loan_269ss_269t"]:
             if LOAN.search(t) and is_cash:
-                add(r, "FLAG_269SS_269T", f"Loan/deposit of Rs {amount:,.2f} in cash or bearer mode.")
+                add(r, "FLAG_269SS_269T", f"Loan/deposit of Rs {amount:,.2f} in cash or bearer mode.", "potential")
             elif r["credit"] and is_cash:
                 add(r, "FLAG_269SS_269T", f"Cash deposit of Rs {amount:,.2f}: confirm it is not a loan or deposit "
                                           "taken in cash.")
         # ---- RCM, drawings, EMI, capex (payments only)
         if r["debit"]:
-            if RCM.search(t):
+            if gst_registered and RCM.search(t):
                 add(r, "FLAG_GST_RCM", "Payment to GTA / advocate / security / sponsorship / director: check if GST "
                                        "is payable under reverse charge.")
+            elif gst_registered and RENT.search(t):
+                add(r, "FLAG_GST_RCM", "Rent paid: if the landlord is NOT GST-registered and this is commercial "
+                                       "property, GST is payable by the client under reverse charge (from 10 Oct 2024; "
+                                       "not for composition taxpayers).")
             if PERSONAL.search(t):
                 add(r, "FLAG_DRAWINGS_PERSONAL", "Payee looks personal (food, shopping, travel, school fees, "
                                                  "credit card). Treat as drawings unless a business bill exists.")
@@ -174,8 +197,24 @@ def evaluate(rows: list[dict], history: list[dict] | None = None) -> list[Flag]:
                 over = totals[bucket] > T[limit_key]
                 limit_txt = f"Rs {T[limit_key]:,} per {period}"
             if over:
+                note = ""
+                if entity_type in SMALL_DEDUCTORS and not label.startswith("194I"):
+                    note = (" The client is an individual/HUF: this TDS applies only if last year's turnover was over "
+                            "Rs 1 crore (Rs 50 lakh for a profession).")
                 add(r, "FLAG_TDS_CHECK", f"{label}: Rs {totals[bucket]:,.2f} to '{party}' so far this {period} "
-                                         f"(limit {limit_txt}). Check TDS was deducted; else s.40(a)(ia).")
+                                         f"(limit {limit_txt}). Check TDS was deducted; else s.40(a)(ia).{note}")
+
+    # ---- 194T: partner remuneration / interest (firms and LLPs)
+    if entity_type in ("partnership", "llp"):
+        partner_totals: dict[tuple, float] = defaultdict(float)
+        for r in everything:
+            if not r["debit"] or not PARTNER_PAY.search(text(r)):
+                continue
+            bucket = (narration_key(r["narration"]) or r.get("ledger") or "?", _fy_start(date.fromisoformat(r["txn_date"])))
+            partner_totals[bucket] += r["debit"]
+            if partner_totals[bucket] > T["tds_194t_aggregate"]:
+                add(r, "FLAG_TDS_194T", f"Rs {partner_totals[bucket]:,.2f} to partner '{bucket[0]}' this year "
+                                        f"(limit Rs {T['tds_194t_aggregate']:,}). TDS at 10% under s.194T.")
 
     # ---- duplicates: same amount and same party within 7 days
     by_key: dict[tuple, list[dict]] = defaultdict(list)
@@ -201,7 +240,8 @@ def evaluate(rows: list[dict], history: list[dict] | None = None) -> list[Flag]:
 def run_for_statement(conn, statement_id: int, actor: str = "system") -> int:
     from ..security.audit_log import log
 
-    st = conn.execute("SELECT client_id FROM statements WHERE id = ?", (statement_id,)).fetchone()
+    st = conn.execute("SELECT s.client_id, c.entity_type, c.gstin FROM statements s JOIN clients c "
+                      "ON c.id = s.client_id WHERE s.id = ?", (statement_id,)).fetchone()
     rows = [dict(r) for r in conn.execute(
         "SELECT id, txn_date, narration, reference, debit, credit, ledger, fy_id FROM transactions "
         "WHERE statement_id = ? AND status != 'halted'", (statement_id,))]
@@ -213,11 +253,11 @@ def run_for_statement(conn, statement_id: int, actor: str = "system") -> int:
         f"SELECT id, txn_date, narration, reference, debit, credit, ledger, fy_id FROM transactions "
         f"WHERE client_id = ? AND status != 'halted' AND fy_id IN ({','.join('?' * len(fy_ids))})",
         (st["client_id"], *fy_ids)) if r["id"] not in ids]
-    flags = evaluate(rows, history)
+    flags = evaluate(rows, history, st["entity_type"] or "", bool((st["gstin"] or "").strip()))
     n = 0
     for f in flags:
-        n += conn.execute("INSERT OR IGNORE INTO audit_flags (transaction_id, code, detail) VALUES (?, ?, ?)",
-                          (f.transaction_id, f.code, f.detail)).rowcount
+        n += conn.execute("INSERT OR IGNORE INTO audit_flags (transaction_id, code, detail, level) VALUES (?, ?, ?, ?)",
+                          (f.transaction_id, f.code, f.detail, f.level)).rowcount
     log(conn, actor, "AUDIT_FLAGS", entity_type="statement", entity_id=statement_id, new={"new_flags": n})
     return n
 

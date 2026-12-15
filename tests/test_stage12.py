@@ -29,7 +29,8 @@ def csv_bytes(text: str) -> bytes:
 
 
 GOOD_CSV = (
-    "SBI Account statement, IFSC SBIN0001234\n\n"
+    "SBI Account statement, IFSC SBIN0001234\n"
+    "\"Opening Balance : 1,00,000.00\"\n\n"
     "Txn Date,Value Date,Description,Ref No./Cheque No.,Debit,Credit,Balance\n"
     "01-09-2026,01-09-2026,NEFT/RAJESH TRADERS,N1,5000.00,,95000.00\n"
     "02-09-2026,02-09-2026,UPI/MEHTA ENTERPRISES,U1,,20000.00,115000.00\n"
@@ -42,14 +43,14 @@ def test_one_paisa_error_halts_with_exact_row():
     bad = GOOD_CSV.replace("114982.30", "114982.31")
     data = statements.read_statement_bytes(csv_bytes(bad), "sbi.csv", None)
     assert not data.passed and data.balance_check.startswith("HALTED")
-    assert data.issues[0].source_row == 6 and "difference 0.01" in data.issues[0].problem
+    assert data.issues[0].source_row == 7 and "difference 0.01" in data.issues[0].problem
 
 
 def test_good_statement_passes_and_reads_fields():
     data = statements.read_statement_bytes(csv_bytes(GOOD_CSV), "sbi.csv", None)
     assert data.passed and data.parser == "table:SBI"
     t = data.txns[0]
-    assert (t.reference, t.value_date, t.source_row, t.debit) == ("N1", date(2026, 9, 1), 4, 5000.0)
+    assert (t.reference, t.value_date, t.source_row, t.debit) == ("N1", date(2026, 9, 1), 5, 5000.0)
     assert data.opening_balance == 100000.0 and data.closing_balance == 114982.30
 
 
@@ -155,7 +156,7 @@ def test_halted_statement_fix_and_recheck(setup, vault):
     assert {r[0] for r in conn.execute("SELECT status FROM transactions")} == {"halted"}
     assert workflow.classify_statement(conn, None, sid) == {"rule": 0, "ai": 0, "suspense": 0}   # never reaches AI
     issue = conn.execute("SELECT * FROM statement_issues").fetchone()
-    assert issue["source_row"] == 6
+    assert issue["source_row"] == 7
 
     last = conn.execute("SELECT id FROM transactions ORDER BY id DESC").fetchone()[0]
     with pytest.raises(ValueError):
@@ -193,7 +194,10 @@ def test_password_pdf_kept_and_opened_later(setup, vault):
     with pytest.raises(workflow.NeedsPassword):
         workflow.parse_document(conn, vault, None, did, extra_password="wrong")
     sid, data = workflow.parse_document(conn, vault, None, did, extra_password="AB1234", remember_password=True)
-    assert data.passed
+    assert len(data.txns) == 2
+    # No opening balance printed and no earlier statement: held until staff confirm the opening.
+    assert not data.passed and "not proven" in data.issues[-1].problem
+    assert workflow.set_opening(conn, sid, 10000.00, "ravi", "printed on page 1") == []
     client = workflow.get_client(conn, cid)
     assert "AB1234" not in client["pdf_passwords"] and workflow.pdf_passwords(vault, client) == ["AB1234"]
 
@@ -208,8 +212,9 @@ def test_column_map_fallback(setup, vault):
     workflow.save_column_map(conn, cid, "SBI Current",
                              {"header_row": 0, "date": 0, "narration": 1, "debit": 2, "credit": 3, "balance": 4}, "ravi")
     sid, data = workflow.parse_document(conn, vault, None, did)
-    assert data.passed and data.parser == "saved-column-map"
-    # Next month: same bank reads by itself
+    assert data.parser == "saved-column-map" and len(data.txns) == 2
+    assert workflow.set_opening(conn, sid, 1000.00, "ravi", "printed on page 1") == []
+    # Next month: same bank reads by itself, and its opening is proven by September's closing
     nxt = "Posted On,What,Out,In,Left\n01/10/2026,C,10,,940\n"
     sid2, d2 = workflow.import_statement(conn, vault, None, cid, "SBI Current", "coop-oct.csv", csv_bytes(nxt))
     assert d2.passed and len(d2.txns) == 1

@@ -10,6 +10,9 @@ Closing {{ '{:,.2f}'.format(st.closing_balance) if st.closing_balance is not non
 </div>
 {% if issues %}<div class="card"><h2>Problems found</h2><table><tr><th>Page</th><th>Row</th><th>Problem</th></tr>
 {% for i in issues %}<tr><td>{{ i.source_page or '' }}</td><td>{{ i.source_row or '' }}</td><td>{{ i.problem }}</td></tr>{% endfor %}</table>
+{% if st.gate == 'halted' and me.can('prepare') %}<form method="post" action="/client/{{ client.id }}/statements/{{ st.id }}/opening" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
+Opening balance printed on the statement: <input name="opening" size="12" placeholder="e.g. 100000.00 (minus if overdrawn)" required>
+<input name="reason" size="24" placeholder="where it is printed" required><button class="secondary">Confirm opening</button></form>{% endif %}
 {% if st.gate == 'halted' %}<p class="row"><form method="post" action="/client/{{ client.id }}/statements/{{ st.id }}/recheck"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Check again</button></form>
 {% if me.can('approve') %}<form method="post" action="/client/{{ client.id }}/statements/{{ st.id }}/accept" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
 <input name="reason" size="50" placeholder="Reason for accepting without a full balance check" required><button class="secondary">Accept anyway</button></form>{% endif %}</p>{% endif %}

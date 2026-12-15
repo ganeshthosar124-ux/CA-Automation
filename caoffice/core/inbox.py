@@ -98,10 +98,11 @@ class Ingestor:
                 return {"ok": True, "needs_password": True, "document_id": exc.document_id}
             except workflow.DocumentFailed as exc:   # kept in the vault; staff map columns on screen
                 return {"ok": True, "failed": True, "document_id": exc.document_id, "reason": str(exc)}
-            if data.passed:
+        if data.passed:                    # after the import is committed: the AI never holds the write lock
+            with self.lock, db.session() as conn:
                 workflow.classify_statement(conn, self._llm(), sid, actor=actor)
-            return {"ok": True, "statement_id": sid, "gate": "passed" if data.passed else "halted",
-                    "lines": len(data.txns)}
+        return {"ok": True, "statement_id": sid, "gate": "passed" if data.passed else "halted",
+                "lines": len(data.txns)}
 
     # ---- Vault_Inbox
     def handle_inbox_file(self, path: Path) -> dict:
