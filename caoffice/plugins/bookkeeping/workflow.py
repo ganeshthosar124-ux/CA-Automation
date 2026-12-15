@@ -19,7 +19,8 @@ from caoffice.security.audit_log import log
 from caoffice.core.db import next_client_code
 from caoffice.core.config import settings
 from caoffice.security.vault import Vault
-from caoffice.tally_connector.client import ImportResult, Ledger, TallyClient
+from caoffice.tally_connector import preflight
+from caoffice.tally_connector.client import ImportResult, Ledger, TallyClient, TallyError, Voucher
 
 
 class PermissionDenied(Exception):
@@ -380,30 +381,132 @@ def ensure_suspense_ledger(conn: sqlite3.Connection, tally: TallyClient, client_
                  (client_id, settings.suspense_ledger))
 
 
+def voucher_tag(txn: sqlite3.Row, kind: str = "") -> str:
+    """Short marker put in the Tally narration, so a voucher can always be found again by our own key."""
+    key = (txn["idem_key"] or f"id{txn['id']}")[:12]
+    return f"[CAO{kind}:{key}]"
+
+
+def _tally_voucher_for(txn: sqlite3.Row, company: str) -> Voucher:
+    v = classify.build_voucher(txn, txn["bank_ledger"], txn["ledger"], txn["voucher_type"])
+    tag = voucher_tag(txn)
+    v.narration = f"{v.narration[:480]} {tag}"
+    v.remote_id = f"caoffice:{company}:{txn['idem_key'] or txn['id']}"
+    return v
+
+
+def _index_by_tag(tally: TallyClient, company: str, days: list[date]) -> dict[str, "TallyVoucher"]:
+    import re as _re
+    if not days:
+        return {}
+    out = {}
+    for tv in tally.voucher_index(company, min(days), max(days)):
+        if tv.cancelled:
+            continue
+        for tag in _re.findall(r"\[CAO(?:-C)?:[0-9a-f]{1,12}\]|\[CAO(?:-C)?:id\d+\]", tv.narration):
+            out[tag] = tv
+    return out
+
+
 def post_approved(conn: sqlite3.Connection, tally: TallyClient, client_id: int, user) -> ImportResult:
-    """Send every approved line of this client to Tally, one voucher per line."""
+    """Stage 5. Pre-flight, then one voucher per approved line, each carrying our key so it can never be
+    posted twice; Tally's MASTERID is stored; then the bank balance in Tally is tied out to the statement."""
     actor = _require(user, "post")
     client = get_client(conn, client_id)
+    company = client["tally_company"]
     rows = conn.execute(
         """SELECT t.*, s.bank_ledger FROM transactions t JOIN statements s ON s.id = t.statement_id
            WHERE t.client_id = ? AND t.status = 'approved' ORDER BY t.txn_date, t.id""",
         (client_id,)).fetchall()
+    total = ImportResult(0, 0, 0, [])
+    if not rows:
+        return total
     if any(r["in_suspense"] for r in rows):
         ensure_suspense_ledger(conn, tally, client_id)
-    total = ImportResult(0, 0, 0, [])
+    vouchers = {r["id"]: _tally_voucher_for(r, company) for r in rows}
+    pf = preflight.check(tally, company, list(vouchers.values()), {r["bank_ledger"] for r in rows})
+    if not pf.ok:
+        log(conn, actor, "POST_BLOCKED", entity_type="client", entity_id=client_id, new={"problems": pf.problems})
+        total.errors = len(rows)
+        total.messages = ["Nothing was posted. " + p for p in pf.problems]
+        return total
+
+    days = [date.fromisoformat(r["txn_date"]) for r in rows]
+    already = _index_by_tag(tally, company, days)
+    now = datetime.now().isoformat(timespec="seconds")
+    sent: list[int] = []
     for r in rows:
-        voucher = classify.build_voucher(r, r["bank_ledger"], r["ledger"], r["voucher_type"])
-        result = tally.import_vouchers(client["tally_company"], [voucher])
+        tag = voucher_tag(r)
+        if tag in already:          # in Tally from an earlier run that stopped half-way: never post twice
+            tv = already[tag]
+            conn.execute("UPDATE transactions SET status = 'posted', tally_result = 'already in Tally', "
+                         "tally_master_id = ?, tally_voucher_no = ?, posted_at = ? WHERE id = ?",
+                         (tv.master_id, tv.voucher_number, now, r["id"]))
+            total.altered += 1
+            continue
+        result = tally.import_vouchers(company, [vouchers[r["id"]]])
         if result.ok:
-            conn.execute("UPDATE transactions SET status = 'posted', tally_result = 'created' WHERE id = ?", (r["id"],))
-            total.created += result.created
+            conn.execute("UPDATE transactions SET status = 'posted', tally_result = 'created', tally_master_id = ?, "
+                         "posted_at = ? WHERE id = ?", (str(result.last_vch_id or ""), now, r["id"]))
+            total.created += result.created or 1
+            sent.append(r["id"])
         else:
-            conn.execute("UPDATE transactions SET tally_result = ? WHERE id = ?",
-                         ("; ".join(result.messages) or "rejected by Tally", r["id"]))
+            msg = "; ".join(result.messages) or "rejected by Tally"
+            conn.execute("UPDATE transactions SET tally_result = ? WHERE id = ?", (msg, r["id"]))
             total.errors += 1
-            total.messages.append(f"Line {r['id']}: {'; '.join(result.messages) or 'rejected by Tally'}")
-    log(conn, actor, "post_to_tally", {"client_id": client_id, "created": total.created, "errors": total.errors})
+            total.messages.append(f"Line {r['id']}: {msg}")
+
+    # Post-sync read-back: every line we sent must be found in Tally by its key.
+    if sent:
+        found = _index_by_tag(tally, company, days)
+        missing = 0
+        for r in rows:
+            if r["id"] not in sent:
+                continue
+            tv = found.get(voucher_tag(r))
+            if tv is None:
+                missing += 1
+                conn.execute("UPDATE transactions SET tally_result = 'created, but not found when read back' "
+                             "WHERE id = ?", (r["id"],))
+            else:
+                conn.execute("UPDATE transactions SET tally_master_id = ?, tally_voucher_no = ? WHERE id = ?",
+                             (tv.master_id, tv.voucher_number, r["id"]))
+        if missing:
+            total.messages.append(f"{missing} line(s) were accepted by Tally but could not be read back. "
+                                  "Check the Day Book before posting again.")
+    log(conn, actor, "POST_TO_TALLY", entity_type="client", entity_id=client_id,
+        new={"created": total.created, "already_in_tally": total.altered, "errors": total.errors})
+    for (sid,) in {(r["statement_id"],) for r in rows}:
+        try:
+            t = tie_out(conn, tally, sid, actor)
+        except TallyError as exc:
+            total.messages.append(f"Bank balance tie-out not done: {exc}")
+            continue
+        if t and t["diff"] is not None and abs(t["diff"]) >= 0.01:
+            total.messages.append(
+                f"Tie-out: {t['bank_ledger']} in Tally on {t['date']} is Rs {t['tally']:,.2f}, the statement says "
+                f"Rs {t['statement']:,.2f} (difference Rs {t['diff']:,.2f}). Check opening balance and other entries.")
     return total
+
+
+def tie_out(conn: sqlite3.Connection, tally: TallyClient, statement_id: int, actor: str = "system") -> dict | None:
+    """Compare the bank ledger's closing balance in Tally with the statement's closing balance (to the paisa)."""
+    st = conn.execute("SELECT s.*, c.tally_company FROM statements s JOIN clients c ON c.id = s.client_id "
+                      "WHERE s.id = ?", (statement_id,)).fetchone()
+    last = conn.execute("SELECT MIN(txn_date), MAX(txn_date) FROM transactions WHERE statement_id = ?",
+                        (statement_id,)).fetchone()
+    if st is None or last[1] is None or st["closing_balance"] is None:
+        return None
+    end = date.fromisoformat(st["period_to"] or last[1])
+    fy_start = date(end.year if end.month >= 4 else end.year - 1, 4, 1)
+    in_tally = tally.ledger_closing(st["tally_company"], st["bank_ledger"], fy_start, end)
+    diff = None if in_tally is None else round(in_tally - st["closing_balance"], 2)
+    conn.execute("UPDATE statements SET tally_closing = ?, tieout_diff = ?, tieout_at = ? WHERE id = ?",
+                 (in_tally, diff, datetime.now().isoformat(timespec="seconds"), statement_id))
+    log(conn, actor, "TIE_OUT", entity_type="statement", entity_id=statement_id,
+        new={"tally": in_tally, "statement": st["closing_balance"], "diff": diff})
+    return {"bank_ledger": st["bank_ledger"], "date": end.strftime("%d-%m-%Y"), "tally": in_tally or 0.0,
+            "statement": st["closing_balance"], "diff": diff}
 
 
 # ---------------------------------------------------------------- suspense loop
@@ -464,43 +567,85 @@ def clear_suspense(conn: sqlite3.Connection, tally: TallyClient, client_id: int,
     (None = remember all)."""
     actor = _require(user, "post")
     client = get_client(conn, client_id)
-    ledgers = {l.name: l for l in cached_ledgers(conn, client_id)}
+    company = client["tally_company"]
+    rows = [r for r in (conn.execute("SELECT * FROM transactions WHERE id = ? AND client_id = ? AND status = 'answered'",
+                                     (i, client_id)).fetchone() for i in txn_ids) if r is not None]
     total = ImportResult(0, 0, 0, [])
-    for txn_id in txn_ids:
-        r = conn.execute("SELECT * FROM transactions WHERE id = ? AND client_id = ? AND status = 'answered'",
-                         (txn_id, client_id)).fetchone()
-        if r is None:
-            continue
+    if not rows:
+        return total
+    new_ledgers = {}
+    for r in rows:
         target = r["resolved_ledger"] or ""
         if target.startswith("NEW: "):
             name, _, group = target[5:].rpartition(" [")
-            group = group.rstrip("]")
-            created = tally.create_ledger(client["tally_company"], name, group)
+            new_ledgers[name.strip()] = group.rstrip("]").strip()
+    plan = []
+    for r in rows:
+        target = r["resolved_ledger"] or ""
+        if target.startswith("NEW: "):
+            target = target[5:].rpartition(" [")[0].strip()
+        v = suspense.clearing_journal(r, target)
+        v.narration = f"{v.narration[:480]} {voucher_tag(r, '-C')}"
+        v.remote_id = f"caoffice:{company}:{r['idem_key'] or r['id']}:clear"
+        plan.append((r, target, v))
+    pf = preflight.check(tally, company, [v for _, _, v in plan], allow_missing=set(new_ledgers))
+    if not pf.ok:
+        log(conn, actor, "POST_BLOCKED", entity_type="client", entity_id=client_id, new={"problems": pf.problems})
+        total.errors = len(rows)
+        total.messages = ["Nothing was posted. " + p for p in pf.problems]
+        return total
+
+    # New ledgers: only a partner may create them, and only under a group that exists in Tally.
+    created_ok: set[str] = set()
+    if new_ledgers:
+        groups = set(tally.groups(company))
+        for name, group in new_ledgers.items():
+            if name in pf.live_ledgers:
+                created_ok.add(name)
+                continue
+            if user.role != "partner":
+                total.messages.append(f"New ledger '{name}' needs a partner's approval; those lines were skipped.")
+                continue
+            if group not in groups:
+                total.messages.append(f"Group '{group}' for new ledger '{name}' is not in Tally; those lines were skipped.")
+                continue
+            created = tally.create_ledger(company, name, group)
             if not created.ok:
-                total.errors += 1
-                total.messages.append(f"Line {txn_id}: could not create ledger {name}: {created.messages}")
+                total.messages.append(f"Could not create ledger {name}: {created.messages}")
                 continue
             conn.execute("INSERT OR IGNORE INTO ledgers (client_id, name, parent) VALUES (?, ?, ?)", (client_id, name, group))
-            log(conn, actor, "LEDGER_CREATE", entity_type="ledger", entity_id=name, new={"group": group})
-            ledgers[name] = Ledger(name, group)
-            target = name
-        if target not in ledgers:
+            log(conn, actor, "LEDGER_CREATE", entity_type="ledger", entity_id=name, new={"group": group},
+                reason="approved by partner while clearing Suspense")
+            created_ok.add(name)
+
+    already = _index_by_tag(tally, company, [v.date for _, _, v in plan])
+    for r, target, v in plan:
+        txn_id = r["id"]
+        if target not in pf.live_ledgers and target not in created_ok:
             total.errors += 1
-            total.messages.append(f"Line {txn_id}: ledger '{target}' not found")
+            if target not in new_ledgers:
+                total.messages.append(f"Line {txn_id}: ledger '{target}' not found")
             continue
-        result = tally.import_vouchers(client["tally_company"], [suspense.clearing_journal(r, target)])
-        if result.ok:
-            conn.execute("UPDATE transactions SET status = 'cleared', resolved_ledger = ? WHERE id = ?", (target, txn_id))
-            remember = remember_ids is None or txn_id in remember_ids
-            if remember:
-                classify.learn_from_staff(conn, client_id, r["narration"], r["debit"] > 0, target,
-                                          source="client_reply", actor=actor)
-            log(conn, actor, "SUSPENSE_CLEAR", entity_type="transaction", entity_id=txn_id,
-                old=settings.suspense_ledger, new=target, detail={"remember_rule": remember})
-            total.created += 1
+        tag = voucher_tag(r, "-C")
+        if tag in already:
+            master_id, result_ok = already[tag].master_id, True
+            total.altered += 1
         else:
-            total.errors += 1
-            total.messages.append(f"Line {txn_id}: {'; '.join(result.messages)}")
+            result = tally.import_vouchers(company, [v])
+            master_id, result_ok = str(result.last_vch_id or ""), result.ok
+            if not result_ok:
+                total.errors += 1
+                total.messages.append(f"Line {txn_id}: {'; '.join(result.messages) or 'rejected by Tally'}")
+                continue
+            total.created += 1
+        conn.execute("UPDATE transactions SET status = 'cleared', resolved_ledger = ?, clear_master_id = ? WHERE id = ?",
+                     (target, master_id, txn_id))
+        remember = remember_ids is None or txn_id in remember_ids
+        if remember:
+            classify.learn_from_staff(conn, client_id, r["narration"], r["debit"] > 0, target,
+                                      source="client_reply", actor=actor)
+        log(conn, actor, "SUSPENSE_CLEAR", entity_type="transaction", entity_id=txn_id,
+            old=settings.suspense_ledger, new=target, detail={"remember_rule": remember, "tally_master_id": master_id})
     for (qid,) in conn.execute("SELECT DISTINCT q.id FROM client_queries q JOIN client_query_items i ON i.query_id = q.id "
                                "WHERE q.client_id = ? AND q.status = 'answered'", (client_id,)).fetchall():
         left = conn.execute("SELECT COUNT(*) FROM client_query_items i JOIN transactions t ON t.id = i.transaction_id "

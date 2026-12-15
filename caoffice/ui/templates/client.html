@@ -29,13 +29,14 @@
 </table></div>{% endif %}
 
 {% if statements %}<div class="card"><h2>Statements</h2><table>
-<tr><th>File</th><th>Bank</th><th>Period</th><th class="num">Opening</th><th class="num">Closing</th><th>Read by</th><th>Balance check</th></tr>
+<tr><th>File</th><th>Bank</th><th>Period</th><th class="num">Opening</th><th class="num">Closing</th><th>Read by</th><th>Balance check</th><th>Tally tie-out</th></tr>
 {% for s in statements %}<tr class="{{ 'attn' if s.gate == 'halted' }}"><td><a href="/client/{{ client.id }}/statements/{{ s.id }}">{{ s.original_name }}</a></td>
 <td>{{ s.bank_ledger }}</td><td class="small">{{ s.period_from }} to {{ s.period_to }}</td>
 <td class="num">{{ '{:,.2f}'.format(s.opening_balance) if s.opening_balance is not none }}</td>
 <td class="num">{{ '{:,.2f}'.format(s.closing_balance) if s.closing_balance is not none }}</td>
 <td class="small">{{ s.parser }}</td>
-<td>{% if s.gate == 'halted' %}<b class="err">ON HOLD</b> <a href="/client/{{ client.id }}/statements/{{ s.id }}">fix</a>{% else %}{{ s.balance_check }}{% endif %}</td></tr>{% endfor %}
+<td>{% if s.gate == 'halted' %}<b class="err">ON HOLD</b> <a href="/client/{{ client.id }}/statements/{{ s.id }}">fix</a>{% else %}{{ s.balance_check }}{% endif %}</td>
+<td class="small">{% if s.tieout_at %}{% if s.tieout_diff is not none and s.tieout_diff|abs < 0.01 %}Matches Tally{% elif s.tieout_diff is none %}Bank ledger not found{% else %}<b class="err">Differs by {{ '{:,.2f}'.format(s.tieout_diff) }}</b>{% endif %}<br>{{ s.tieout_at[:16] }}{% else %}not posted yet{% endif %}</td></tr>{% endfor %}
 </table></div>{% endif %}
 
 {% if me.can('admin') %}<div class="card"><h2>Client settings</h2>

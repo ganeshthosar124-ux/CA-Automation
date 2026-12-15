@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import re
 import threading
+from xml.sax.saxutils import escape
 from datetime import date
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -34,19 +35,61 @@ LEDGERS = [
 
 # ---------------------------------------------------------------- fake Tally
 class FakeTally(BaseHTTPRequestHandler):
+    """A small stateful stand-in for TallyPrime's XML server: it keeps the ledgers and vouchers it is
+    sent, gives each voucher a MASTERID, treats a repeated REMOTEID as an alteration (like Tally),
+    and answers the collections the tool asks for."""
     received: list[str] = []
+    ledgers: dict[str, str] = {}
+    vouchers: dict[str, dict] = {}      # remote id -> voucher
+    next_id = 100
+    books_from = "20260401"
+
+    @classmethod
+    def reset(cls):
+        cls.received = []
+        cls.ledgers = dict(LEDGERS)
+        cls.vouchers = {}
+        cls.next_id = 100
 
     def log_message(self, *a):  # silence
         pass
+
+    def _vouchers_between(self, body):
+        f = re.search(r"<SVFROMDATE>(\d+)</SVFROMDATE>", body)
+        t = re.search(r"<SVTODATE>(\d+)</SVTODATE>", body)
+        lo, hi = (f.group(1) if f else "0"), (t.group(1) if t else "99999999")
+        return [v for v in FakeTally.vouchers.values() if lo <= v["date"] <= hi]
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"])).decode()
         FakeTally.received.append(body)
         if "<ID>OpenCompanies</ID>" in body:
             out = '<ENVELOPE><BODY><DATA><COLLECTION><COMPANY NAME="Demo Pvt Ltd"><NAME>Demo Pvt Ltd</NAME></COMPANY></COLLECTION></DATA></BODY></ENVELOPE>'
+        elif "<ID>CompanyInfo</ID>" in body:
+            out = (f'<ENVELOPE><COMPANY NAME="Demo Pvt Ltd"><STARTINGFROM>{self.books_from}</STARTINGFROM>'
+                   f'<BOOKSFROM>{self.books_from}</BOOKSFROM></COMPANY></ENVELOPE>')
+        elif "<ID>GroupList</ID>" in body:
+            groups = ["Indirect Expenses", "Sundry Creditors", "Sundry Debtors", "Bank Accounts", "Suspense A/c"]
+            out = "<ENVELOPE>" + "".join(f'<GROUP NAME="{g}"/>' for g in groups) + "</ENVELOPE>"
+        elif "<ID>VchTypeList</ID>" in body:
+            out = "<ENVELOPE>" + "".join(f'<VOUCHERTYPE NAME="{t}"/>' for t in ("Payment", "Receipt", "Contra", "Journal")) + "</ENVELOPE>"
         elif "<ID>LedgerList</ID>" in body:
-            items = "".join(f'<LEDGER NAME="{n}"><PARENT>{p}</PARENT></LEDGER>' for n, p in LEDGERS)
+            items = "".join(f'<LEDGER NAME="{escape(n)}"><PARENT>{p}</PARENT></LEDGER>' for n, p in FakeTally.ledgers.items())
             out = f"<ENVELOPE><BODY><DATA><COLLECTION>{items}</COLLECTION></DATA></BODY></ENVELOPE>"
+        elif "<ID>LedgerBalances</ID>" in body:
+            bal: dict[str, float] = {}
+            for v in self._vouchers_between(body):
+                for name, amt in v["lines"]:
+                    bal[name] = bal.get(name, 0.0) + amt
+            opening = {"HDFC Bank": -100000.0}           # opening Dr 1,00,000 (debit is negative in Tally)
+            items = "".join(f'<LEDGER NAME="{escape(n)}"><CLOSINGBALANCE>{bal.get(n, 0.0) + opening.get(n, 0.0):.2f}'
+                            f'</CLOSINGBALANCE></LEDGER>' for n in FakeTally.ledgers)
+            out = f"<ENVELOPE>{items}</ENVELOPE>"
+        elif "<ID>VchIndex</ID>" in body:
+            items = "".join(f'<VOUCHER><DATE>{v["date"]}</DATE><MASTERID>{v["id"]}</MASTERID><VOUCHERNUMBER>{v["id"] - 99}'
+                            f'</VOUCHERNUMBER><VOUCHERTYPENAME>{v["type"]}</VOUCHERTYPENAME><NARRATION>{v["narration"]}'
+                            f'</NARRATION></VOUCHER>' for v in self._vouchers_between(body))
+            out = f"<ENVELOPE>{items}</ENVELOPE>"
         elif "<ID>VchHistory</ID>" in body:
             vch = []
             for i in range(3):
@@ -57,15 +100,34 @@ class FakeTally(BaseHTTPRequestHandler):
                     '<ALLLEDGERENTRIES.LIST><LEDGERNAME>HDFC Bank</LEDGERNAME><AMOUNT>5000.00</AMOUNT></ALLLEDGERENTRIES.LIST></VOUCHER>')
             out = f"<ENVELOPE><BODY><DATA><COLLECTION>{''.join(vch)}</COLLECTION></DATA></BODY></ENVELOPE>"
         elif "Import Data" in body:
-            n = body.count("<VOUCHER ") + body.count("<LEDGER NAME=")
-            # Reject vouchers whose ledgers do not exist, like Tally does.
-            names = re.findall(r"<LEDGERNAME>(.*?)</LEDGERNAME>", body)
-            known = {x for x, _ in LEDGERS} | {"Suspense Account", "Printing & Stationery"}
-            bad = [x for x in names if x.replace("&amp;", "&") not in known]
-            if bad:
-                out = f"<RESPONSE><CREATED>0</CREATED><ALTERED>0</ALTERED><ERRORS>1</ERRORS><LINEERROR>Ledger '{bad[0]}' does not exist!</LINEERROR></RESPONSE>"
+            created = altered = 0
+            for name, parent in re.findall(r'<LEDGER NAME="(.*?)" ACTION="Create"><NAME>.*?</NAME><PARENT>(.*?)</PARENT>', body):
+                FakeTally.ledgers[name.replace("&amp;", "&")] = parent
+                created += 1
+            last = 0
+            for m in re.finditer(r"<VOUCHER( REMOTEID=\"(.*?)\")? VCHTYPE=\"(.*?)\".*?<DATE>(\d+)</DATE>.*?"
+                                 r"<NARRATION>(.*?)</NARRATION>(.*?)</VOUCHER>", body, re.S):
+                lines = [(n.replace("&amp;", "&"), float(a)) for n, a in
+                         re.findall(r"<LEDGERNAME>(.*?)</LEDGERNAME>.*?<AMOUNT>(.*?)</AMOUNT>", m.group(6))]
+                bad = [n for n, _ in lines if n not in FakeTally.ledgers]
+                if bad:
+                    out = (f"<RESPONSE><CREATED>0</CREATED><ALTERED>0</ALTERED><ERRORS>1</ERRORS>"
+                           f"<LINEERROR>Ledger '{bad[0]}' does not exist!</LINEERROR></RESPONSE>")
+                    break
+                rid = m.group(2) or f"anon{len(FakeTally.vouchers)}"
+                if rid in FakeTally.vouchers:
+                    vid = FakeTally.vouchers[rid]["id"]
+                    altered += 1
+                else:
+                    vid = FakeTally.next_id
+                    FakeTally.next_id += 1
+                    created += 1
+                FakeTally.vouchers[rid] = {"id": vid, "type": m.group(3), "date": m.group(4),
+                                           "narration": m.group(5), "lines": lines}
+                last = vid
             else:
-                out = f"<RESPONSE><CREATED>{n}</CREATED><ALTERED>0</ALTERED><ERRORS>0</ERRORS></RESPONSE>"
+                out = (f"<RESPONSE><CREATED>{created}</CREATED><ALTERED>{altered}</ALTERED><LASTVCHID>{last}</LASTVCHID>"
+                       f"<ERRORS>0</ERRORS><EXCEPTIONS>0</EXCEPTIONS></RESPONSE>")
         else:
             out = "<RESPONSE>unknown</RESPONSE>"
         data = out.encode()
@@ -78,6 +140,7 @@ class FakeTally(BaseHTTPRequestHandler):
 
 @pytest.fixture(scope="module")
 def tally_url():
+    FakeTally.reset()
     server = HTTPServer(("127.0.0.1", 0), FakeTally)
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()

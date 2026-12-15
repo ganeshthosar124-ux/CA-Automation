@@ -10,7 +10,7 @@ import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import date
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, quoteattr
 
 import httpx
 
@@ -40,6 +40,7 @@ class Voucher:
     narration: str
     lines: list[LedgerLine] = field(default_factory=list)
     reference: str = ""
+    remote_id: str = ""   # stable id: importing the same voucher again alters it, never a second copy
 
 
 @dataclass
@@ -48,10 +49,35 @@ class ImportResult:
     altered: int
     errors: int
     messages: list[str]
+    last_vch_id: int = 0      # Tally's MASTERID of the last voucher created/altered
 
     @property
     def ok(self) -> bool:
-        return self.errors == 0 and self.created + self.altered > 0
+        return self.errors == 0 and not self.messages and self.created + self.altered > 0
+
+
+@dataclass
+class CompanyInfo:
+    name: str
+    starting_from: date | None
+    books_from: date | None
+
+
+@dataclass
+class TallyVoucher:
+    master_id: str
+    voucher_number: str
+    voucher_type: str
+    date: date
+    narration: str
+    cancelled: bool = False
+
+
+def _tdate(text: str | None) -> date | None:
+    text = (text or "").strip()
+    if re.fullmatch(r"\d{8}", text):
+        return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+    return None
 
 
 # Tally sometimes emits control-character references that are not valid XML 1.0.
@@ -130,6 +156,57 @@ class TallyClient:
                 out.append(Ledger(name=name, parent=(led.findtext("PARENT") or "").strip()))
         return out
 
+    def company_info(self, company: str) -> CompanyInfo | None:
+        body = """<ENVELOPE>
+<HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>CompanyInfo</ID></HEADER>
+<BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT></STATICVARIABLES>
+<TDL><TDLMESSAGE><COLLECTION NAME="CompanyInfo" ISMODIFY="No"><TYPE>Company</TYPE><FETCH>NAME, STARTINGFROM, BOOKSFROM</FETCH></COLLECTION></TDLMESSAGE></TDL>
+</DESC></BODY></ENVELOPE>"""
+        for c in self._post(body).iter("COMPANY"):
+            name = c.get("NAME") or (c.findtext("NAME") or "")
+            if name == company:
+                return CompanyInfo(name, _tdate(c.findtext("STARTINGFROM")), _tdate(c.findtext("BOOKSFROM")))
+        return None
+
+    def groups(self, company: str) -> list[str]:
+        root = self._post(self._collection_request(company, "GroupList", "Group", "NAME"))
+        return [g.get("NAME") or g.findtext("NAME") or "" for g in root.iter("GROUP")]
+
+    def voucher_types(self, company: str) -> list[str]:
+        root = self._post(self._collection_request(company, "VchTypeList", "VoucherType", "NAME, PARENT"))
+        return [v.get("NAME") or v.findtext("NAME") or "" for v in root.iter("VOUCHERTYPE")]
+
+    def ledger_closing(self, company: str, ledger: str, from_date: date, to_date: date) -> float | None:
+        """Closing balance of one ledger on to_date, debit positive (as a bank shows it)."""
+        extra = (f"<SVFROMDATE>{from_date:%Y%m%d}</SVFROMDATE>"
+                 f"<SVTODATE>{to_date:%Y%m%d}</SVTODATE>")
+        root = self._post(self._collection_request(company, "LedgerBalances", "Ledger", "NAME, CLOSINGBALANCE",
+                                                   extra_vars=extra))
+        for led in root.iter("LEDGER"):
+            if (led.get("NAME") or led.findtext("NAME") or "") == ledger:
+                return round(-_amount(led.findtext("CLOSINGBALANCE")), 2)   # Tally: debit is negative
+        return None
+
+    def voucher_index(self, company: str, from_date: date, to_date: date) -> list[TallyVoucher]:
+        """Vouchers in a date range with their MASTERID, used to read back what was posted."""
+        extra = (f"<SVFROMDATE>{from_date:%Y%m%d}</SVFROMDATE>"
+                 f"<SVTODATE>{to_date:%Y%m%d}</SVTODATE>")
+        root = self._post(self._collection_request(
+            company, "VchIndex", "Voucher", "DATE, MASTERID, VOUCHERNUMBER, VOUCHERTYPENAME, NARRATION, ISCANCELLED",
+            extra_vars=extra))
+        out = []
+        for v in root.iter("VOUCHER"):
+            d = _tdate(v.findtext("DATE"))
+            if d is None:
+                continue
+            out.append(TallyVoucher(
+                master_id=(v.findtext("MASTERID") or "").strip(),
+                voucher_number=(v.findtext("VOUCHERNUMBER") or "").strip(),
+                voucher_type=(v.findtext("VOUCHERTYPENAME") or v.get("VCHTYPE") or "").strip(),
+                date=d, narration=(v.findtext("NARRATION") or "").strip(),
+                cancelled=(v.findtext("ISCANCELLED") or "No").strip() == "Yes"))
+        return out
+
     def vouchers(self, company: str, from_date: date, to_date: date) -> list[Voucher]:
         """Past vouchers, used to learn which narration goes to which ledger."""
         extra = (f"<SVFROMDATE>{from_date:%Y%m%d}</SVFROMDATE>"
@@ -178,8 +255,9 @@ class TallyClient:
                 "</ALLLEDGERENTRIES.LIST>"
             )
         ref = f"<REFERENCE>{escape(v.reference)}</REFERENCE>" if v.reference else ""
+        rid = f" REMOTEID={quoteattr(v.remote_id)}" if v.remote_id else ""
         return (
-            f'<VOUCHER VCHTYPE="{escape(v.voucher_type)}" ACTION="Create" OBJVIEW="Accounting Voucher View">'
+            f'<VOUCHER{rid} VCHTYPE={quoteattr(v.voucher_type)} ACTION="Create" OBJVIEW="Accounting Voucher View">'
             f"<DATE>{v.date:%Y%m%d}</DATE>"
             f"<EFFECTIVEDATE>{v.date:%Y%m%d}</EFFECTIVEDATE>"
             f"<VOUCHERTYPENAME>{escape(v.voucher_type)}</VOUCHERTYPENAME>"
@@ -232,4 +310,7 @@ class TallyClient:
                 return 0
 
         messages = [e.text.strip() for e in root.iter("LINEERROR") if e.text and e.text.strip()]
-        return ImportResult(num("CREATED"), num("ALTERED"), num("ERRORS"), messages)
+        errors = num("ERRORS") + num("EXCEPTIONS")
+        if num("EXCEPTIONS") and not messages:
+            messages.append("Tally reported an exception (check the ledger names and the voucher date)")
+        return ImportResult(num("CREATED"), num("ALTERED"), errors, messages, num("LASTVCHID"))

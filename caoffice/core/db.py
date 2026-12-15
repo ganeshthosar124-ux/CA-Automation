@@ -279,6 +279,10 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("documents", "bank_ledger", "TEXT"),
     ("statements", "printed_opening", "REAL"),
     ("statements", "printed_closing", "REAL"),
+    ("statements", "tally_closing", "REAL"),
+    ("statements", "tieout_diff", "REAL"),
+    ("statements", "tieout_at", "TEXT"),
+    ("transactions", "clear_master_id", "TEXT"),
 ]
 
 

@@ -72,10 +72,26 @@ This keeps two same-day lines with the same amount and no reference apart.
   columns can be typed in. The reply (sheet or pasted text) is matched by Q No and applies to every
   line of that question. "Remember this rule" is ticked per line when clearing.
 
+## Milestone 5: stage 5 (done)
+
+* `tally_connector/preflight.py`: before anything is sent, it checks that Tally answers and the
+  client's company is open. Every date must be on or after the company's books-from date. Every
+  ledger and voucher type must exist in the live company. The bank ledger must sit under a bank
+  group, and every voucher must balance. If any check fails, nothing is posted.
+* Duplicate-proof posting: each voucher carries `REMOTEID=caoffice:<company>:<idempotency key>`, so
+  Tally alters it instead of adding a second copy. Each voucher also carries a `[CAO:key]` marker in
+  its narration. Before posting, the tool reads the Day Book range. Lines already in Tally (for
+  example after a crash half-way) are marked posted, not sent again. The downloaded import file
+  uses the same keys.
+* Tally's MASTERID (`LASTVCHID`) and voucher number are stored per line after a read-back. Lines
+  Tally accepted but that can't be read back are reported.
+* Tie-out: after posting, the bank ledger's closing balance in Tally is compared with the
+  statement's closing balance to the paisa. The result is shown per statement and logged.
+* New ledgers while clearing Suspense: only a partner can create one, and only under a group that
+  exists in Tally. Each one is logged.
+
 ## Gaps against the spec, closed one milestone at a time
 
-5. **Stage 5:** a pre-flight check of the Tally company and year, ledger creation only with partner
-   approval, an idempotency key in each voucher, MASTERID storage, and a bank-balance tie-out with Tally.
 6. **Stage 6:** Argon2id passwords, a 15-minute idle timeout, client-level access, a log that cannot be
    changed or deleted, the key protected by Windows DPAPI, and an 11:30 PM backup with a SHA-256
    manifest and a morning alert if it failed.

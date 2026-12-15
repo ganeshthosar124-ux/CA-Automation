@@ -507,9 +507,15 @@ def post(cid: int, ctx: Ctx = Depends(require("post"))):
             result = workflow.post_approved(conn, tally(), cid, ctx.user)
     except (TallyError, RuntimeError) as exc:
         return flash(f"/client/{cid}?tab=approved", str(exc))
+    if result.created == 0 and result.altered == 0 and result.errors:
+        return flash(f"/client/{cid}?tab=approved", " | ".join(result.messages[:6]))
     msg = f"{result.created} voucher(s) created in Tally."
+    if result.altered:
+        msg += f" {result.altered} were already in Tally from an earlier run and were not posted again."
     if result.errors:
-        msg += f" {result.errors} failed: " + " | ".join(result.messages[:5])
+        msg += f" {result.errors} failed."
+    if result.messages:
+        msg += " " + " | ".join(result.messages[:5])
     return flash(f"/client/{cid}?tab=posted", msg)
 
 
@@ -522,8 +528,8 @@ def tally_file(cid: int, ctx: Ctx = Depends(require("post"))):
         rows = conn.execute(
             """SELECT t.*, s.bank_ledger FROM transactions t JOIN statements s ON s.id = t.statement_id
                WHERE t.client_id = ? AND t.status = 'approved' ORDER BY t.txn_date, t.id""", (cid,)).fetchall()
-        from ..ai_engine import classify
-        vouchers = [classify.build_voucher(r, r["bank_ledger"], r["ledger"], r["voucher_type"]) for r in rows]
+        # Same keys as live posting: importing this file twice, or after a live post, never doubles an entry.
+        vouchers = [workflow._tally_voucher_for(r, client["tally_company"]) for r in rows]
         audit.log(conn, ctx.actor, "export_tally_file", {"client_id": cid, "vouchers": len(vouchers)}, ctx.ip)
     xml = TallyClient.import_file_xml(client["tally_company"], vouchers)
     return Response(xml, media_type="application/xml",
