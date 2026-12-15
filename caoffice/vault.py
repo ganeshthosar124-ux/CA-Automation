@@ -1,0 +1,85 @@
+"""Encryption of client documents and secrets at rest.
+
+One master key file (secrets/master.key) is created on first start. Client files are stored
+encrypted with it (AES-128-CBC + HMAC-SHA256, via Fernet), so a copied data folder is unreadable.
+KEEP A COPY OF THE KEY on a pen drive in the office safe: without it, files cannot be opened.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import os
+import secrets
+from datetime import datetime
+from pathlib import Path
+
+from cryptography.fernet import Fernet, InvalidToken
+
+from .config import settings
+
+
+class VaultError(RuntimeError):
+    pass
+
+
+def _restrict(path: Path) -> None:
+    try:
+        os.chmod(path, 0o600)       # on Windows this only sets read-only bits; NTFS rights are set by setup
+    except OSError:
+        pass
+
+
+def load_or_create_key(path: Path | None = None) -> bytes:
+    path = Path(path or settings.key_file)
+    if path.exists():
+        key = path.read_bytes().strip()
+        Fernet(key)          # raises if the file is damaged
+        return key
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = Fernet.generate_key()
+    path.write_bytes(key)
+    _restrict(path)
+    return key
+
+
+class Vault:
+    def __init__(self, key: bytes | None = None, files_dir: Path | None = None):
+        self.key = key or load_or_create_key()
+        self.fernet = Fernet(self.key)
+        self.files_dir = Path(files_dir or settings.files_dir)
+        self.files_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---- small secrets (PDF passwords etc.)
+    def seal(self, text: str) -> str:
+        return self.fernet.encrypt(text.encode("utf-8")).decode("ascii") if text else ""
+
+    def unseal(self, token: str) -> str:
+        if not token:
+            return ""
+        try:
+            return self.fernet.decrypt(token.encode("ascii")).decode("utf-8")
+        except InvalidToken as exc:
+            raise VaultError("Could not decrypt: wrong key file?") from exc
+
+    def subkey(self, purpose: str) -> bytes:
+        return hmac.new(base64.urlsafe_b64decode(self.key), purpose.encode(), hashlib.sha256).digest()
+
+    # ---- files
+    def store(self, data: bytes, original_name: str) -> tuple[str, str]:
+        """Encrypt and save. Returns (stored_name, sha256 of the original)."""
+        digest = hashlib.sha256(data).hexdigest()
+        stored = f"{datetime.now():%Y%m}/{secrets.token_hex(12)}.enc"
+        target = self.files_dir / stored
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(self.fernet.encrypt(data))
+        return stored, digest
+
+    def read(self, stored_name: str) -> bytes:
+        target = (self.files_dir / stored_name).resolve()
+        if self.files_dir.resolve() not in target.parents:
+            raise VaultError("Bad file path.")
+        try:
+            return self.fernet.decrypt(target.read_bytes())
+        except InvalidToken as exc:
+            raise VaultError(f"File {stored_name} is damaged or was encrypted with another key.") from exc

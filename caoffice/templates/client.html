@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}{{ client.name }} - CA Office{% endblock %}
+{% block body %}
+<h1>{{ client.name }} <span class="muted small">Tally: {{ client.tally_company }}</span></h1>
+
+<div class="card"><div class="row">
+<form method="post" action="/client/{{ client.id }}/sync"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">1. Sync ledgers from Tally ({{ ledgers|length }})</button></form>
+<form method="post" action="/client/{{ client.id }}/learn" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div><label>Bank ledger</label><select name="bank_ledger">{% for b in banks %}<option>{{ b.name }}</option>{% endfor %}</select></div>
+<div><label>Months</label><input name="months" type="number" value="12" style="width:70px"></div>
+<button class="secondary">2. Learn from past entries</button></form>
+<form method="post" action="/client/{{ client.id }}/statement" enctype="multipart/form-data" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div><label>Bank ledger</label><select name="bank_ledger" required>{% for b in banks %}<option>{{ b.name }}</option>{% endfor %}</select></div>
+<div><label>Statement (PDF, Excel, CSV, image)</label><input type="file" name="file" required></div>
+<button>3. Read statement</button></form>
+<form method="post" action="/client/{{ client.id }}/reclassify"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">Ask AI again on unclear lines</button></form>
+</div>
+{% if statements %}<p class="small muted">Last statement: {{ statements[0].original_name }} ({{ statements[0].period_from }} to {{ statements[0].period_to }}). Balance check: {{ statements[0].balance_check }}</p>{% endif %}
+</div>
+
+<datalist id="ledgers">{% for l in ledgers %}<option value="{{ l.name }}">{{ l.parent }}</option>{% endfor %}<option value="{{ suspense_ledger }}"></datalist>
+
+<div class="tabs">
+{% for k, label in [('review','Needs review'),('approved','Approved'),('posted','Posted'),('suspense','Suspense'),('cleared','Cleared')] %}
+<a href="?tab={{ k }}" class="{{ 'on' if tab==k }}">{{ label }} ({{ counts[k] }})</a>{% endfor %}
+</div>
+<div class="card" style="border-top-left-radius:0">
+{% if tab == 'suspense' %}
+<div class="row" style="margin-bottom:10px">
+<form method="post" action="/client/{{ client.id }}/suspense-sheet"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Download question sheet for client</button></form>
+<a href="/client/{{ client.id }}/suspense-message"><button type="button" class="secondary">WhatsApp / email text</button></a>
+<form method="post" action="/client/{{ client.id }}/answers" enctype="multipart/form-data" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div><label>Filled sheet from client</label><input type="file" name="sheet"></div>
+<div><label>or paste client's reply</label><textarea name="reply_text" rows="2" cols="40"></textarea></div>
+<button>Read answers</button></form></div>
+<form method="post" action="/client/{{ client.id }}/clear"><input type="hidden" name="csrf" value="{{ csrf }}">
+<table><tr><th></th><th>Ref</th><th>Date</th><th>Bank narration</th><th class="num">Paid out</th><th class="num">Received</th><th>Status</th><th>Client said</th><th>Move to ledger</th><th>Check</th></tr>
+{% for r in rows %}<tr>
+<td>{% if r.status == 'answered' %}<input type="checkbox" name="sel" value="{{ r.id }}" checked>{% endif %}</td>
+<td>{{ r.id }}</td><td>{{ r.txn_date }}</td><td>{{ r.narration }}</td>
+<td class="num">{{ '%.2f'|format(r.debit) if r.debit }}</td><td class="num">{{ '%.2f'|format(r.credit) if r.credit }}</td>
+<td>{{ r.status|replace('_',' ') }}</td><td>{{ r.client_answer or '' }}</td>
+<td>{% if r.status == 'answered' %}<input name="resolved_{{ r.id }}" value="{{ r.resolved_ledger or '' }}" list="ledgers" size="28">{% endif %}</td>
+<td class="small">{{ r.reason if r.status == 'answered' else '' }}</td></tr>
+{% else %}<tr><td colspan="10" class="muted">Nothing here.</td></tr>{% endfor %}
+</table>
+{% if me.can('post') %}<p><button>Clear ticked items in Tally (journal from Suspense)</button></p>{% endif %}</form>
+
+{% else %}
+<form method="post" action="/client/{{ client.id }}/review"><input type="hidden" name="csrf" value="{{ csrf }}">
+<table><tr>{% if tab=='review' %}<th></th>{% endif %}<th>Date</th><th>Bank</th><th>Narration</th><th class="num">Paid out</th><th class="num">Received</th><th>Ledger</th><th>Type</th><th>How</th><th>Why</th>{% if tab in ('posted','approved') %}<th>Tally</th>{% endif %}</tr>
+{% for r in rows %}<tr class="{{ 'attn' if tab=='review' and needs_person(r) }}">
+{% if tab=='review' %}<td><input type="checkbox" name="sel" value="{{ r.id }}" {{ '' if needs_person(r) else 'checked' }}></td>{% endif %}
+<td>{{ r.txn_date }}</td><td class="small">{{ r.bank_ledger }}</td><td>{{ r.narration }}</td>
+<td class="num">{{ '%.2f'|format(r.debit) if r.debit }}</td><td class="num">{{ '%.2f'|format(r.credit) if r.credit }}</td>
+<td>{% if tab=='review' %}<input name="ledger_{{ r.id }}" value="{{ r.ledger or '' }}" list="ledgers" size="28">{% else %}{{ r.ledger }}{% endif %}</td>
+<td>{{ r.voucher_type or '' }}</td>
+<td><span class="badge {{ r.source }}">{{ r.source or '' }}{% if r.confidence is not none and r.source in ('rule','ai') %} {{ (r.confidence*100)|round|int }}%{% endif %}</span></td>
+<td class="small">{{ r.reason or '' }}</td>{% if tab in ('posted','approved') %}<td class="small">{{ r.tally_result or '' }}</td>{% endif %}</tr>
+{% else %}<tr><td colspan="11" class="muted">Nothing here.</td></tr>{% endfor %}
+</table>
+{% if tab=='review' and rows %}<p class="row">
+<button name="action" value="save" class="secondary">Save changes</button>
+{% if me.can('approve') %}<button name="action" value="approve_selected">Approve ticked</button>
+<button name="action" value="approve_confident" class="secondary">Approve only high-confidence lines</button>{% else %}<span class="small muted">A partner approves these.</span>{% endif %}
+<span class="small muted">Yellow rows are large amounts or below 90% confidence: check them yourself.</span></p>{% endif %}
+</form>
+{% if tab=='approved' and rows and me.can('post') %}<div class="row"><form method="post" action="/client/{{ client.id }}/post"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Post {{ rows|length }} approved line(s) to Tally</button></form>
+<form method="post" action="/client/{{ client.id }}/tally-file"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">Download as Tally import file</button></form></div>{% endif %}
+{% endif %}
+</div>
+{% endblock %}

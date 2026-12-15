@@ -1,0 +1,235 @@
+"""Talks to TallyPrime through its built-in XML server (F1 > Settings > Connectivity,
+"TallyPrime acts as: Both", port 9000).
+
+Reads ledgers and past vouchers, and imports approved vouchers. Nothing is sent to
+Tally unless a person has approved it in the review screen.
+"""
+from __future__ import annotations
+
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from datetime import date
+from xml.sax.saxutils import escape
+
+import httpx
+
+from ..config import is_local_url, settings
+
+
+class TallyError(RuntimeError):
+    pass
+
+
+@dataclass
+class Ledger:
+    name: str
+    parent: str  # group, e.g. "Indirect Expenses", "Bank Accounts", "Sundry Creditors"
+
+
+@dataclass
+class LedgerLine:
+    ledger: str
+    amount: float  # Tally convention: debit is negative, credit is positive
+
+
+@dataclass
+class Voucher:
+    voucher_type: str  # Payment / Receipt / Contra / Journal
+    date: date
+    narration: str
+    lines: list[LedgerLine] = field(default_factory=list)
+    reference: str = ""
+
+
+@dataclass
+class ImportResult:
+    created: int
+    altered: int
+    errors: int
+    messages: list[str]
+
+    @property
+    def ok(self) -> bool:
+        return self.errors == 0 and self.created + self.altered > 0
+
+
+# Tally sometimes emits control-character references that are not valid XML 1.0.
+_BAD_XML = re.compile(r"&#(?:[0-8]|1[124-9]|2[0-9]|3[01]);")
+
+
+def _parse(xml_text: str) -> ET.Element:
+    try:
+        return ET.fromstring(_BAD_XML.sub("", xml_text))
+    except ET.ParseError as exc:
+        raise TallyError(f"Tally sent a reply that is not valid XML: {exc}") from exc
+
+
+def _amount(text: str | None) -> float:
+    if not text:
+        return 0.0
+    # Amounts can look like "-1234.50" or "1234.50 Dr" or contain commas.
+    cleaned = text.replace(",", "").strip()
+    match = re.search(r"-?\d+(?:\.\d+)?", cleaned)
+    return float(match.group()) if match else 0.0
+
+
+class TallyClient:
+    def __init__(self, url: str | None = None, timeout: float = 60.0):
+        self.url = url or settings.tally_url
+        if not is_local_url(self.url):
+            raise TallyError(f"TALLY_URL {self.url} is not on the office network.")
+        self.timeout = timeout
+
+    # ---------- transport ----------
+    def _post(self, body: str) -> ET.Element:
+        try:
+            resp = httpx.post(
+                self.url, trust_env=False,
+                content=body.encode("utf-8"),
+                headers={"Content-Type": "text/xml; charset=utf-8"},
+                timeout=self.timeout,
+            )
+        except httpx.HTTPError as exc:
+            raise TallyError(
+                f"Cannot reach Tally at {self.url}. Is TallyPrime open on the server PC "
+                f"with the XML server on? ({exc})"
+            ) from exc
+        if resp.status_code != 200:
+            raise TallyError(f"Tally replied with HTTP {resp.status_code}")
+        return _parse(resp.text)
+
+    @staticmethod
+    def _collection_request(company: str, coll_id: str, coll_type: str, fetch: str,
+                            extra_vars: str = "", child_of: str = "") -> str:
+        child = f"<CHILDOF>{escape(child_of)}</CHILDOF>" if child_of else ""
+        return f"""<ENVELOPE>
+<HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>{coll_id}</ID></HEADER>
+<BODY><DESC>
+<STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT><SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY>{extra_vars}</STATICVARIABLES>
+<TDL><TDLMESSAGE><COLLECTION NAME="{coll_id}" ISMODIFY="No"><TYPE>{coll_type}</TYPE>{child}<FETCH>{fetch}</FETCH></COLLECTION></TDLMESSAGE></TDL>
+</DESC></BODY></ENVELOPE>"""
+
+    # ---------- reads ----------
+    def companies(self) -> list[str]:
+        """Companies currently open in Tally."""
+        body = """<ENVELOPE>
+<HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>OpenCompanies</ID></HEADER>
+<BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT></STATICVARIABLES>
+<TDL><TDLMESSAGE><COLLECTION NAME="OpenCompanies" ISMODIFY="No"><TYPE>Company</TYPE><FETCH>NAME</FETCH></COLLECTION></TDLMESSAGE></TDL>
+</DESC></BODY></ENVELOPE>"""
+        root = self._post(body)
+        return [c.get("NAME") or (c.findtext("NAME") or "") for c in root.iter("COMPANY")]
+
+    def ledgers(self, company: str) -> list[Ledger]:
+        root = self._post(self._collection_request(company, "LedgerList", "Ledger", "NAME, PARENT"))
+        out = []
+        for led in root.iter("LEDGER"):
+            name = led.get("NAME") or led.findtext("NAME") or ""
+            if name:
+                out.append(Ledger(name=name, parent=(led.findtext("PARENT") or "").strip()))
+        return out
+
+    def vouchers(self, company: str, from_date: date, to_date: date) -> list[Voucher]:
+        """Past vouchers, used to learn which narration goes to which ledger."""
+        extra = (f"<SVFROMDATE>{from_date:%Y%m%d}</SVFROMDATE>"
+                 f"<SVTODATE>{to_date:%Y%m%d}</SVTODATE>")
+        req = self._collection_request(
+            company, "VchHistory", "Voucher",
+            "DATE, VOUCHERTYPENAME, NARRATION, REFERENCE, ALLLEDGERENTRIES.LEDGERNAME, ALLLEDGERENTRIES.AMOUNT",
+            extra_vars=extra,
+        )
+        root = self._post(req)
+        out = []
+        for v in root.iter("VOUCHER"):
+            raw_date = (v.findtext("DATE") or "").strip()
+            try:
+                vdate = date(int(raw_date[:4]), int(raw_date[4:6]), int(raw_date[6:8]))
+            except ValueError:
+                continue
+            lines = []
+            for tag in ("ALLLEDGERENTRIES.LIST", "LEDGERENTRIES.LIST"):
+                for le in v.findall(tag):
+                    name = (le.findtext("LEDGERNAME") or "").strip()
+                    if name:
+                        lines.append(LedgerLine(name, _amount(le.findtext("AMOUNT"))))
+            out.append(Voucher(
+                voucher_type=(v.findtext("VOUCHERTYPENAME") or v.get("VCHTYPE") or "").strip(),
+                date=vdate,
+                narration=(v.findtext("NARRATION") or "").strip(),
+                reference=(v.findtext("REFERENCE") or "").strip(),
+                lines=lines,
+            ))
+        return out
+
+    # ---------- writes ----------
+    @staticmethod
+    def voucher_xml(v: Voucher) -> str:
+        if abs(sum(l.amount for l in v.lines)) > 0.005:
+            raise ValueError(f"Voucher does not balance: {v}")
+        entries = []
+        for line in v.lines:
+            is_debit = line.amount < 0
+            entries.append(
+                "<ALLLEDGERENTRIES.LIST>"
+                f"<LEDGERNAME>{escape(line.ledger)}</LEDGERNAME>"
+                f"<ISDEEMEDPOSITIVE>{'Yes' if is_debit else 'No'}</ISDEEMEDPOSITIVE>"
+                f"<AMOUNT>{line.amount:.2f}</AMOUNT>"
+                "</ALLLEDGERENTRIES.LIST>"
+            )
+        ref = f"<REFERENCE>{escape(v.reference)}</REFERENCE>" if v.reference else ""
+        return (
+            f'<VOUCHER VCHTYPE="{escape(v.voucher_type)}" ACTION="Create" OBJVIEW="Accounting Voucher View">'
+            f"<DATE>{v.date:%Y%m%d}</DATE>"
+            f"<EFFECTIVEDATE>{v.date:%Y%m%d}</EFFECTIVEDATE>"
+            f"<VOUCHERTYPENAME>{escape(v.voucher_type)}</VOUCHERTYPENAME>"
+            f"<NARRATION>{escape(v.narration)}</NARRATION>{ref}"
+            + "".join(entries)
+            + "</VOUCHER>"
+        )
+
+    @classmethod
+    def import_file_xml(cls, company: str, vouchers: list[Voucher]) -> str:
+        """A file staff can load in Tally (Gateway of Tally > Import > Vouchers) when the
+        live connection is not set up."""
+        msgs = "".join(f'<TALLYMESSAGE xmlns:UDF="TallyUDF">{cls.voucher_xml(v)}</TALLYMESSAGE>' for v in vouchers)
+        return (f"<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER><BODY><IMPORTDATA>"
+                f"<REQUESTDESC><REPORTNAME>Vouchers</REPORTNAME><STATICVARIABLES>"
+                f"<SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY></STATICVARIABLES></REQUESTDESC>"
+                f"<REQUESTDATA>{msgs}</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>")
+
+    def import_vouchers(self, company: str, vouchers: list[Voucher]) -> ImportResult:
+        if not vouchers:
+            return ImportResult(0, 0, 0, [])
+        msgs = "".join(
+            f'<TALLYMESSAGE xmlns:UDF="TallyUDF">{self.voucher_xml(v)}</TALLYMESSAGE>' for v in vouchers
+        )
+        body = f"""<ENVELOPE>
+<HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>
+<BODY><IMPORTDATA>
+<REQUESTDESC><REPORTNAME>Vouchers</REPORTNAME><STATICVARIABLES><SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY></STATICVARIABLES></REQUESTDESC>
+<REQUESTDATA>{msgs}</REQUESTDATA>
+</IMPORTDATA></BODY></ENVELOPE>"""
+        return self._import_result(self._post(body))
+
+    def create_ledger(self, company: str, name: str, parent: str) -> ImportResult:
+        body = f"""<ENVELOPE>
+<HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>
+<BODY><IMPORTDATA>
+<REQUESTDESC><REPORTNAME>All Masters</REPORTNAME><STATICVARIABLES><SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY></STATICVARIABLES></REQUESTDESC>
+<REQUESTDATA><TALLYMESSAGE xmlns:UDF="TallyUDF">
+<LEDGER NAME="{escape(name)}" ACTION="Create"><NAME>{escape(name)}</NAME><PARENT>{escape(parent)}</PARENT></LEDGER>
+</TALLYMESSAGE></REQUESTDATA>
+</IMPORTDATA></BODY></ENVELOPE>"""
+        return self._import_result(self._post(body))
+
+    @staticmethod
+    def _import_result(root: ET.Element) -> ImportResult:
+        def num(tag: str) -> int:
+            try:
+                return int((root.findtext(f".//{tag}") or "0").strip())
+            except ValueError:
+                return 0
+
+        messages = [e.text.strip() for e in root.iter("LINEERROR") if e.text and e.text.strip()]
+        return ImportResult(num("CREATED"), num("ALTERED"), num("ERRORS"), messages)

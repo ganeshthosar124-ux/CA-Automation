@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card"><h2>Message for {{ client.name }}</h2>
+<p class="muted">Copy this into WhatsApp or email and attach the question sheet.</p>
+<textarea rows="20" style="width:100%">{{ text }}</textarea>
+<p><a href="/client/{{ client.id }}?tab=suspense">Back</a></p></div>
+{% endblock %}

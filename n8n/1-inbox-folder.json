@@ -1,0 +1,74 @@
+{
+  "name": "CA Office - 1. Read files saved in the Inbox folder",
+  "nodes": [
+    {
+      "parameters": {
+        "triggerOn": "folder",
+        "path": "={{ $env.CAOFFICE_INBOX }}",
+        "events": [
+          "add"
+        ],
+        "options": {
+          "awaitWriteFinish": true,
+          "ignored": "**/_*/**",
+          "usePolling": true
+        }
+      },
+      "id": "7edebc78-2307-43cb-9b96-0bdaf58a3399",
+      "name": "New file in Inbox",
+      "type": "n8n-nodes-base.localFileTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8000/api/inbox",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $env.CAOFFICE_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 1800000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ path: $json.path }) }}"
+      },
+      "id": "2e7248bb-ccb4-473c-8812-a5927c95e81d",
+      "name": "Send to CA Office",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        260,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "New file in Inbox": {
+      "main": [
+        [
+          {
+            "node": "Send to CA Office",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "all"
+  },
+  "active": false
+}

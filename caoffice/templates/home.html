@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card"><h2>Tally</h2><div>{{ tally_status }}</div></div>
+<div class="card"><h2>Clients</h2>
+<table><tr><th>Client</th><th>Tally company</th><th>To review</th><th>To post</th><th>In Suspense</th></tr>
+{% for c in clients %}<tr><td><a href="/client/{{ c.id }}">{{ c.name }}</a></td><td>{{ c.tally_company }}</td>
+<td>{{ c.to_review }}</td><td>{{ c.to_post }}</td><td>{{ c.in_suspense }}</td></tr>{% else %}<tr><td colspan="5" class="muted">No clients yet.</td></tr>{% endfor %}
+</table></div>
+{% if me.can('prepare') %}<div class="card"><h2>Add client</h2>
+<form method="post" action="/clients" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div><label>Client name</label><input name="name" required></div>
+<div><label>Company name exactly as in Tally</label><input name="tally_company" required></div>
+<div><label>PAN</label><input name="pan" size="11"></div>
+<div><label>GSTIN</label><input name="gstin" size="16"></div>
+<div><label>WhatsApp number</label><input name="whatsapp"></div>
+<div><label>Email</label><input name="email" type="email"></div>
+<div><label>Statement PDF passwords (comma separated)</label><input name="pdf_passwords"></div>
+<button>Add</button></form></div>{% endif %}
+{% endblock %}

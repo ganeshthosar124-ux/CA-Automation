@@ -1,0 +1,8 @@
+.venv/
+data/
+secrets/
+backups/
+Inbox/
+.env
+__pycache__/
+*.pyc

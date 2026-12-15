@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card" style="max-width:460px;margin:40px auto"><h2>First-time setup: partner account</h2>
+<p class="small muted">This account approves entries, posts to Tally, manages staff logins and backups.</p>
+<form method="post" action="/setup">
+<p><label>Your name</label><input name="full_name" required style="width:100%"></p>
+<p><label>Username</label><input name="username" required style="width:100%"></p>
+<p><label>Password (10+ characters, letters and numbers)</label><input name="password" type="password" required style="width:100%"></p>
+<p><label>Password again</label><input name="password2" type="password" required style="width:100%"></p>
+<button>Create</button></form></div>
+{% endblock %}

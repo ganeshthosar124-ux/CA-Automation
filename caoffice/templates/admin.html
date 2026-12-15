@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card"><h2>System check</h2><table>
+{% for k in ('tally','local_ai','activity_log','last_backup') %}<tr><th style="width:160px">{{ k|replace('_',' ')|capitalize }}</th><td>{{ health[k] }}</td></tr>{% endfor %}
+</table></div>
+<div class="card"><h2>Staff logins</h2>
+<table><tr><th>Username</th><th>Name</th><th>Role</th><th>Status</th><th></th></tr>
+{% for u in users %}<tr><td>{{ u.username }}</td><td>{{ u.full_name }}</td><td>{{ u.role }}</td>
+<td>{{ 'active' if u.active else 'disabled' }}{% if u.locked_until %} <span class="err">locked</span>{% endif %}</td>
+<td><form method="post" action="/admin/users/{{ u.id }}" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
+<button name="action" value="{{ 'disable' if u.active else 'enable' }}" class="secondary">{{ 'Disable' if u.active else 'Enable' }}</button>
+<button name="action" value="unlock" class="secondary">Unlock</button>
+<input name="password" type="password" placeholder="new temporary password" size="20">
+<button name="action" value="reset" class="secondary">Reset password</button></form></td></tr>{% endfor %}
+</table>
+<h2 style="margin-top:14px">Add staff member</h2>
+<form method="post" action="/admin/users" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div><label>Username</label><input name="username" required></div>
+<div><label>Full name</label><input name="full_name" required></div>
+<div><label>Role</label><select name="role">{% for r in roles %}<option {{ 'selected' if r=='staff' }}>{{ r }}</option>{% endfor %}</select></div>
+<div><label>Temporary password</label><input name="password" type="password" required></div>
+<button>Add</button></form>
+<p class="small muted">partner: approves and posts &middot; staff: prepares work &middot; viewer: read only</p></div>
+
+<div class="card"><h2>Backup</h2>
+{% if not backup_key %}<p class="err">Backup key not created yet. On the server PC run: <code>python -m caoffice.cli backup-keys</code></p>{% endif %}
+<form method="post" action="/admin/backup"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Back up now</button></form>
+<table style="margin-top:8px"><tr><th>Latest backups</th><th>Folder</th><th class="num">Size</th></tr>
+{% for name, folder, size in backups %}<tr><td>{{ name }}</td><td>{{ folder }}</td><td class="num">{{ (size/1048576)|round(1) }} MB</td></tr>
+{% else %}<tr><td colspan="3" class="muted">No backups yet.</td></tr>{% endfor %}</table></div>
+
+<div class="card"><h2>Activity log</h2>
+<p class="{{ '' if chain_ok else 'err' }}">{{ chain }}</p>
+<table><tr><th>When</th><th>Who</th><th>What</th><th>Details</th><th>PC</th></tr>
+{% for r in log %}<tr><td class="small">{{ r.at }}</td><td>{{ r.actor }}</td><td>{{ r.action }}</td><td class="small">{{ r.detail[:200] }}</td><td class="small">{{ r.ip }}</td></tr>{% endfor %}
+</table></div>
+{% endblock %}

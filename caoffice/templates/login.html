@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card" style="max-width:380px;margin:40px auto"><h2>Log in</h2>
+<form method="post" action="/login">
+<p><label>Username</label><input name="username" autocomplete="username" required autofocus style="width:100%"></p>
+<p><label>Password</label><input name="password" type="password" autocomplete="current-password" required style="width:100%"></p>
+<button>Log in</button></form>
+<p class="small muted">5 wrong passwords lock the account for 15 minutes.</p></div>
+{% endblock %}
