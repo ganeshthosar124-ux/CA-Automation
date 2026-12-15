@@ -18,13 +18,11 @@ from caoffice.security import audit_log as audit
 from caoffice.security import backup
 from caoffice.security import auth as security
 from caoffice.core.db import session
-from caoffice.security.vault import Vault
+from caoffice.security.vault import Vault, open_vault
 
 
 def _boot() -> Vault:
-    v = Vault()
-    audit.set_key(v.subkey("audit"))
-    return v
+    return open_vault()
 
 
 def main(argv: list[str] | None = None) -> int:

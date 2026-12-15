@@ -11,7 +11,11 @@
 <button name="action" value="{{ 'disable' if u.active else 'enable' }}" class="secondary">{{ 'Disable' if u.active else 'Enable' }}</button>
 <button name="action" value="unlock" class="secondary">Unlock</button>
 <input name="password" type="password" placeholder="new temporary password" size="20">
-<button name="action" value="reset" class="secondary">Reset password</button></form></td></tr>{% endfor %}
+<button name="action" value="reset" class="secondary">Reset password</button></form>
+{% if u.role != 'partner' %}<form method="post" action="/admin/users/{{ u.id }}/clients" class="row small" style="margin-top:4px"><input type="hidden" name="csrf" value="{{ csrf }}">
+<label><input type="checkbox" name="all_clients" value="1" {{ 'checked' if u.all_clients }}> all clients</label>
+<select name="client" multiple size="3">{% for c in all_clients %}<option value="{{ c.id }}" {{ 'selected' if c.id in assigned.get(u.id, ()) }}>{{ c.code }} {{ c.name }}</option>{% endfor %}</select>
+<button class="secondary">Save client access</button></form>{% endif %}</td></tr>{% endfor %}
 </table>
 <h2 style="margin-top:14px">Add staff member</h2>
 <form method="post" action="/admin/users" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
@@ -20,7 +24,7 @@
 <div><label>Role</label><select name="role">{% for r in roles %}<option {{ 'selected' if r=='staff' }}>{{ r }}</option>{% endfor %}</select></div>
 <div><label>Temporary password</label><input name="password" type="password" required></div>
 <button>Add</button></form>
-<p class="small muted">partner: approves and posts &middot; staff: prepares work &middot; viewer: read only</p></div>
+<p class="small muted">partner: everything, all clients &middot; manager: approves and posts, assigned clients &middot; staff: prepares work, assigned clients &middot; viewer: read only</p></div>
 
 <div class="card"><h2>Backup</h2>
 {% if not backup_key %}<p class="err">Backup key not created yet. On the server PC run: <code>python -m caoffice.cli backup-keys</code></p>{% endif %}

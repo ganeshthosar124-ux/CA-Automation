@@ -83,3 +83,14 @@ class Vault:
             return self.fernet.decrypt(target.read_bytes())
         except InvalidToken as exc:
             raise VaultError(f"File {stored_name} is damaged or was encrypted with another key.") from exc
+
+
+def open_vault() -> "Vault":
+    """Open the vault and hand the derived keys to the activity log and the database."""
+    from ..core import db
+    from . import audit_log
+
+    v = Vault()
+    audit_log.set_key(v.subkey("audit"))
+    db.set_key(v.subkey("database"))
+    return v

@@ -4,6 +4,7 @@ Maker-checker: staff prepare (upload, classify, set ledgers); only a partner app
 Every step is written to the tamper-evident audit log with the name of the person who did it."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from datetime import date, datetime, timedelta
@@ -15,6 +16,7 @@ from caoffice.parsers import statements
 from caoffice.plugins.bookkeeping import suspense
 from caoffice.ai_engine.ollama import LLM
 from caoffice.security.audit_log import log
+from caoffice.core.db import next_client_code
 from caoffice.core.config import settings
 from caoffice.security.vault import Vault
 from caoffice.tally_connector.client import ImportResult, Ledger, TallyClient
@@ -27,14 +29,47 @@ class PermissionDenied(Exception):
 # ---------------------------------------------------------------- clients & ledgers
 def add_client(conn: sqlite3.Connection, vault: Vault, name: str, tally_company: str, whatsapp: str = "",
                email: str = "", pdf_passwords: list[str] | None = None, pan: str = "", gstin: str = "",
-               actor: str = "staff") -> int:
+               actor: str = "staff", entity_type: str = "proprietorship") -> int:
+    code = next_client_code(conn)
     cur = conn.execute(
-        "INSERT INTO clients (name, tally_company, whatsapp, email, pdf_passwords, pan, gstin) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (name.strip(), tally_company.strip(), whatsapp, email,
-         vault.seal(json.dumps(pdf_passwords or [])), pan.upper().strip(), gstin.upper().strip()),
+        "INSERT INTO clients (code, name, entity_type, tally_company, whatsapp, email, pdf_passwords, pan, gstin, "
+        "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (code, name.strip(), entity_type, tally_company.strip(), whatsapp, email,
+         vault.seal(json.dumps(pdf_passwords or [])), pan.upper().strip(), gstin.upper().strip(),
+         datetime.now().isoformat(timespec="seconds")),
     )
-    log(conn, actor, "add_client", {"name": name, "tally_company": tally_company})
+    log(conn, actor, "CLIENT_ADD", entity_type="client", entity_id=cur.lastrowid,
+        new={"code": code, "name": name, "tally_company": tally_company})
     return cur.lastrowid
+
+
+def financial_year_for(conn: sqlite3.Connection, client_id: int, d: date) -> int:
+    """Indian financial year (April to March) row for this date, created when first needed."""
+    start = date(d.year if d.month >= 4 else d.year - 1, 4, 1)
+    label = f"{start.year}-{str(start.year + 1)[2:]}"
+    row = conn.execute("SELECT id FROM financial_years WHERE client_id = ? AND label = ?", (client_id, label)).fetchone()
+    if row:
+        return row[0]
+    return conn.execute("INSERT INTO financial_years (client_id, label, start_date, end_date) VALUES (?, ?, ?, ?)",
+                        (client_id, label, start.isoformat(), date(start.year + 1, 3, 31).isoformat())).lastrowid
+
+
+def bank_account_for(conn: sqlite3.Connection, client_id: int, tally_ledger: str) -> int:
+    row = conn.execute("SELECT id FROM bank_accounts WHERE client_id = ? AND tally_ledger = ?",
+                       (client_id, tally_ledger)).fetchone()
+    if row:
+        return row[0]
+    return conn.execute("INSERT INTO bank_accounts (client_id, tally_ledger) VALUES (?, ?)",
+                        (client_id, tally_ledger)).lastrowid
+
+
+def idem_key(client_id: int, bank_account_id: int, txn_date: str, debit: float, credit: float,
+             reference: str, balance: float | None) -> str:
+    """Deterministic id for a bank line, stored in the Tally voucher so it is never posted twice.
+    The running balance is included so two same-day lines with the same amount and no ref stay distinct."""
+    raw = "|".join([str(client_id), str(bank_account_id), txn_date, f"{debit:.2f}", f"{credit:.2f}",
+                    (reference or "").strip().upper(), "" if balance is None else f"{balance:.2f}"])
+    return hashlib.sha256(raw.encode()).hexdigest()
 
 
 def pdf_passwords(vault: Vault, client: sqlite3.Row) -> list[str]:
@@ -77,56 +112,48 @@ def learn_history(conn: sqlite3.Connection, tally: TallyClient, client_id: int, 
 # ---------------------------------------------------------------- statements
 def import_statement(conn: sqlite3.Connection, vault: Vault, llm: Optional[LLM], client_id: int,
                      bank_ledger: str, filename: str, data_bytes: bytes,
-                     actor: str = "staff") -> tuple[int, statements.StatementData]:
+                     actor: str = "staff", source: str = "upload") -> tuple[int, statements.StatementData]:
     """Encrypt and keep the original, read every line, check balances, skip lines already imported."""
     client = get_client(conn, client_id)
     stored, digest = vault.store(data_bytes, filename)
-    dup = conn.execute("SELECT id FROM files WHERE client_id = ? AND sha256 = ? AND kind = 'bank_statement'",
-                       (client_id, digest)).fetchone()
+    dup = conn.execute("SELECT id FROM documents WHERE client_id = ? AND sha256 = ?", (client_id, digest)).fetchone()
     if dup:
         (settings.files_dir / stored).unlink(missing_ok=True)
-        raise ValueError(f"This exact file was already uploaded for {client['name']}.")
-    file_id = conn.execute(
-        "INSERT INTO files (client_id, kind, original_name, stored_name, sha256, size, uploaded_by, uploaded_at) "
-        "VALUES (?, 'bank_statement', ?, ?, ?, ?, ?, ?)",
-        (client_id, filename, stored, digest, len(data_bytes), actor, datetime.now().isoformat(timespec="seconds"))
-    ).lastrowid
+        raise ValueError(f"This exact file was already received for {client['name']}.")
+    now = datetime.now().isoformat(timespec="seconds")
+    document_id = conn.execute(
+        "INSERT INTO documents (client_id, kind, original_name, stored_name, sha256, size, source, ingested_by, "
+        "ingested_at) VALUES (?, 'bank_statement', ?, ?, ?, ?, ?, ?, ?)",
+        (client_id, filename, stored, digest, len(data_bytes), source, actor, now)).lastrowid
+    log(conn, actor, "FILE_UPLOAD", entity_type="document", entity_id=document_id,
+        new={"client_id": client_id, "file": filename, "sha256": digest, "source": source})
 
     data = statements.read_statement_bytes(data_bytes, filename, llm, pdf_passwords(vault, client))
     start, end = data.period
+    account_id = bank_account_for(conn, client_id, bank_ledger)
     cur = conn.execute(
-        """INSERT INTO statements (client_id, file_id, bank_ledger, period_from, period_to,
-               opening_balance, closing_balance, balance_check, uploaded_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (client_id, file_id, bank_ledger, start and start.isoformat(), end and end.isoformat(),
+        """INSERT INTO statements (client_id, document_id, bank_account_id, bank_ledger, period_from, period_to,
+               opening_balance, closing_balance, total_debits, total_credits, balance_check, uploaded_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (client_id, document_id, account_id, bank_ledger, start and start.isoformat(), end and end.isoformat(),
          data.opening_balance, data.closing_balance,
-         data.balance_check + ("; " + "; ".join(data.problems) if data.problems else ""),
-         datetime.now().isoformat(timespec="seconds")),
+         round(sum(t.debit for t in data.txns), 2), round(sum(t.credit for t in data.txns), 2),
+         data.balance_check + ("; " + "; ".join(data.problems) if data.problems else ""), now),
     )
     statement_id = cur.lastrowid
-    # Skip lines already imported from an overlapping statement.
-    existing = {
-        (r["txn_date"], r["narration"], r["debit"], r["credit"])
-        for r in conn.execute(
-            "SELECT t.txn_date, t.narration, t.debit, t.credit FROM transactions t "
-            "JOIN statements s ON s.id = t.statement_id WHERE t.client_id = ? AND s.bank_ledger = ?",
-            (client_id, bank_ledger))
-    }
+    conn.execute("UPDATE documents SET status = 'parsed' WHERE id = ?", (document_id,))
     added = 0
     for t in data.txns:
-        key = (t.txn_date.isoformat(), t.narration, t.debit, t.credit)
-        if key in existing:
-            continue
-        existing.add(key)
-        conn.execute(
-            """INSERT INTO transactions (statement_id, client_id, txn_date, narration, reference, debit, credit,
-                   balance, prepared_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (statement_id, client_id, t.txn_date.isoformat(), t.narration, t.reference, t.debit, t.credit,
-             t.balance, actor),
-        )
-        added += 1
-    log(conn, actor, "import_statement",
-        {"client_id": client_id, "file": filename, "file_id": file_id, "rows": len(data.txns), "new": added, "check": data.balance_check})
+        d = t.txn_date.isoformat()
+        key = idem_key(client_id, account_id, d, t.debit, t.credit, t.reference, t.balance)
+        added += conn.execute(
+            """INSERT OR IGNORE INTO transactions (statement_id, client_id, fy_id, bank_account_id, txn_date, narration,
+                   reference, debit, credit, balance, idem_key, prepared_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (statement_id, client_id, financial_year_for(conn, client_id, t.txn_date), account_id, d, t.narration,
+             t.reference, t.debit, t.credit, t.balance, key, actor),
+        ).rowcount
+    log(conn, actor, "STATEMENT_READ", entity_type="statement", entity_id=statement_id, detail=
+        {"client_id": client_id, "file": filename, "document_id": document_id, "rows": len(data.txns), "new": added, "check": data.balance_check})
     return statement_id, data
 
 

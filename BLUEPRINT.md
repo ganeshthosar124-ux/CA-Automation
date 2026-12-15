@@ -15,11 +15,28 @@ Built to Ganesh's master spec. Package `caoffice/`:
 | `cli.py` | server commands: serve, backup, verify-backup, restore, verify-log | 6 |
 | `tests/` | runs against a fake Tally and a fake AI, with temporary data | all |
 
+## Milestone 2: database (done)
+
+`core/db.py`: a single **SQLCipher** file (AES-256). Its key is derived from the master key, so a copied
+`caoffice.db` can't be opened anywhere else. An old unencrypted file is moved aside automatically and
+its logins are carried over.
+
+| Stage | Tables |
+|---|---|
+| masters (all modules) | `clients` (auto code C001..., entity type, PAN/GSTIN/TAN/CIN), `financial_years` (Apr-Mar, created automatically), `bank_accounts`, `ledgers` (with GSTIN and opening balance) |
+| 1 Ingestion | `documents` (SHA-256 per client blocks duplicates, status received/needs_password/parsed/halted/failed, who and when) |
+| 2 Parsing | `statements` (totals, gate passed/halted), `statement_issues` (exact page/row) |
+| 3 Classification | `transactions` (value date, source page/row, idempotency key, AI question), `audit_flags`, `rules` (counterparty memory) |
+| 4 Client queries | `client_queries` (grouped by counterparty, "remember rule"), `client_query_items` |
+| 5 Approval and Tally | `approval_batches` (draft, ready_for_review, approved, posted, with the tie-out result), plus Tally MASTERID and voucher number on each transaction |
+| 6 Security | `users` (partner/manager/staff/viewer), `user_clients` (client-level access), `sessions` (last seen, for the idle timeout), `audit_logs` (who, action, entity, old/new value, reason, keyed hash chain; triggers refuse UPDATE/DELETE) |
+| plugins and jobs | `plugins_installed`, `job_runs` (nightly backup result for the morning alert) |
+
+The idempotency key is SHA-256 of client + bank account + date + amount + ref, plus the running balance.
+This keeps two same-day lines with the same amount and no reference apart.
+
 ## Gaps against the spec, closed one milestone at a time
 
-2. **Database:** move to SQLCipher (an encrypted database file). Add the `financial_years`, `documents`,
-   `audit_flags`, `client_queries` and `approval_batches` tables, a Manager role, assigning clients to
-   staff, and old/new values plus a reason in the activity log.
 3. **Stages 1-2:** a Watchdog folder watcher on `Vault_Inbox/<Client_Code>/Bank_Statements/`, a prompt
    for PDF passwords, a parser registry for 9 banks plus a column-mapping screen, `value_date` and
    source page/row on every line, and a HALT when the balances don't tie to the paisa (today the

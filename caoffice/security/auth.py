@@ -1,8 +1,9 @@
 """Staff logins, roles and sessions.
 
 Roles:
-  partner : everything, including approving entries, posting to Tally and managing users
-  staff   : prepares work (uploads, classifies, sets ledgers, drafts client questions)
+  partner : everything, including managing users, and sees every client
+  manager : approves and posts to Tally (audit manager); sees assigned clients
+  staff   : prepares work (uploads, classifies, sets ledgers, drafts client questions); assigned clients
   viewer  : read only
 Passwords are stored as scrypt hashes. 5 wrong passwords lock the account for 15 minutes.
 """
@@ -12,7 +13,6 @@ import base64
 import hashlib
 import hmac
 import secrets
-import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -21,6 +21,7 @@ from caoffice.core.config import settings
 
 PERMISSIONS = {
     "partner": {"view", "prepare", "approve", "post", "admin"},
+    "manager": {"view", "prepare", "approve", "post"},
     "staff": {"view", "prepare"},
     "viewer": {"view"},
 }
@@ -73,11 +74,11 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 # ---------------------------------------------------------------- users
-def _user(row: sqlite3.Row) -> User:
+def _user(row) -> User:
     return User(row["id"], row["username"], row["full_name"], row["role"], bool(row["must_change_password"]))
 
 
-def create_user(conn: sqlite3.Connection, username: str, full_name: str, role: str, password: str,
+def create_user(conn: object, username: str, full_name: str, role: str, password: str,
                 actor: str = "setup", must_change: bool = True) -> int:
     if role not in PERMISSIONS:
         raise AuthError(f"Unknown role {role}.")
@@ -93,11 +94,11 @@ def create_user(conn: sqlite3.Connection, username: str, full_name: str, role: s
     return cur.lastrowid
 
 
-def user_count(conn: sqlite3.Connection) -> int:
+def user_count(conn: object) -> int:
     return conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
 
 
-def set_password(conn: sqlite3.Connection, user_id: int, new_password: str, actor: str) -> None:
+def set_password(conn: object, user_id: int, new_password: str, actor: str) -> None:
     check_strength(new_password)
     conn.execute("UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?",
                  (hash_password(new_password), user_id))
@@ -105,14 +106,14 @@ def set_password(conn: sqlite3.Connection, user_id: int, new_password: str, acto
     audit.log(conn, actor, "set_password", {"user_id": user_id})
 
 
-def set_active(conn: sqlite3.Connection, user_id: int, active: bool, actor: str) -> None:
+def set_active(conn: object, user_id: int, active: bool, actor: str) -> None:
     conn.execute("UPDATE users SET active = ? WHERE id = ?", (int(active), user_id))
     if not active:
         conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
     audit.log(conn, actor, "set_user_active", {"user_id": user_id, "active": active})
 
 
-def authenticate(conn: sqlite3.Connection, username: str, password: str, ip: str = "") -> User:
+def authenticate(conn: object, username: str, password: str, ip: str = "") -> User:
     row = conn.execute("SELECT * FROM users WHERE username = ?", (username.strip().lower(),)).fetchone()
     # Same work whether or not the user exists, so timing does not reveal usernames.
     ok = verify_password(password, row["password_hash"] if row else hash_password("x" * 12))
@@ -135,7 +136,7 @@ def authenticate(conn: sqlite3.Connection, username: str, password: str, ip: str
     return _user(row)
 
 
-def unlock(conn: sqlite3.Connection, user_id: int, actor: str) -> None:
+def unlock(conn: object, user_id: int, actor: str) -> None:
     conn.execute("UPDATE users SET failed_logins = 0, locked_until = NULL WHERE id = ?", (user_id,))
     audit.log(conn, actor, "unlock_user", {"user_id": user_id})
 
@@ -145,18 +146,19 @@ def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def start_session(conn: sqlite3.Connection, user: User, ip: str = "") -> tuple[str, str]:
+def start_session(conn: object, user: User, ip: str = "") -> tuple[str, str]:
     """Returns (cookie token, csrf token). Only a hash of the cookie is stored."""
     token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
     now = _now()
     conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now.isoformat(timespec="seconds"),))
-    conn.execute("INSERT INTO sessions (token_hash, user_id, csrf, ip, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
-                 (_token_hash(token), user.id, csrf, ip, now.isoformat(timespec="seconds"),
+    conn.execute("INSERT INTO sessions (token_hash, user_id, csrf, ip, created_at, last_seen, expires_at) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 (_token_hash(token), user.id, csrf, ip, now.isoformat(timespec="seconds"), now.isoformat(timespec="seconds"),
                   (now + timedelta(minutes=settings.session_minutes)).isoformat(timespec="seconds")))
     return token, csrf
 
 
-def session_user(conn: sqlite3.Connection, token: str | None) -> tuple[User, str] | None:
+def session_user(conn: object, token: str | None) -> tuple[User, str] | None:
     """(user, csrf) for a valid cookie, else None."""
     if not token:
         return None
@@ -168,6 +170,32 @@ def session_user(conn: sqlite3.Connection, token: str | None) -> tuple[User, str
     return _user(row), row["csrf"]
 
 
-def end_session(conn: sqlite3.Connection, token: str | None) -> None:
+def can_see_client(conn, user: User, client_id: int) -> bool:
+    if user.role == "partner":
+        return True
+    row = conn.execute("SELECT all_clients FROM users WHERE id = ?", (user.id,)).fetchone()
+    if row and row[0]:
+        return True
+    return conn.execute("SELECT 1 FROM user_clients WHERE user_id = ? AND client_id = ?",
+                        (user.id, client_id)).fetchone() is not None
+
+
+def visible_client_ids(conn, user: User) -> list[int] | None:
+    """None means every client."""
+    if user.role == "partner" or conn.execute("SELECT all_clients FROM users WHERE id = ?", (user.id,)).fetchone()[0]:
+        return None
+    return [r[0] for r in conn.execute("SELECT client_id FROM user_clients WHERE user_id = ?", (user.id,))]
+
+
+def assign_clients(conn, user_id: int, client_ids: list[int], all_clients: bool, actor: str) -> None:
+    old = [r[0] for r in conn.execute("SELECT client_id FROM user_clients WHERE user_id = ?", (user_id,))]
+    conn.execute("DELETE FROM user_clients WHERE user_id = ?", (user_id,))
+    conn.executemany("INSERT INTO user_clients (user_id, client_id) VALUES (?, ?)", [(user_id, c) for c in client_ids])
+    conn.execute("UPDATE users SET all_clients = ? WHERE id = ?", (int(all_clients), user_id))
+    audit.log(conn, actor, "ASSIGN_CLIENTS", entity_type="user", entity_id=user_id, old=old,
+              new={"clients": client_ids, "all": all_clients})
+
+
+def end_session(conn: object, token: str | None) -> None:
     if token:
         conn.execute("DELETE FROM sessions WHERE token_hash = ?", (_token_hash(token),))

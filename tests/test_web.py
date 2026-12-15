@@ -56,6 +56,12 @@ def test_first_setup_and_roles(web):
     r = login(staff, "ravi", "Ravi2026!new")
     assert "Clients" in r.text and "Users, log" not in r.text
     assert staff.get("/admin").status_code == 403
+    # Client-level access: not assigned yet -> refused; partner assigns -> allowed
+    assert staff.get("/client/1").status_code == 403
+    with db.session() as conn:
+        rid = conn.execute("SELECT id FROM users WHERE username = 'ravi'").fetchone()[0]
+    web.post(f"/admin/users/{rid}/clients", data={"client": "1", "csrf": token})
+    assert staff.get("/client/1").status_code == 200
     st = csrf_of(r.text)
     assert staff.post("/client/1/post", data={"csrf": st}).status_code == 403
 

@@ -25,7 +25,7 @@ from caoffice.tally_connector.client import TallyClient, TallyError
 from caoffice.core.config import settings
 from caoffice.core.db import session
 from caoffice.security.auth import AuthError, User
-from caoffice.security.vault import Vault
+from caoffice.security.vault import Vault, open_vault
 
 COOKIE = "caoffice_session"
 app = FastAPI(title="CA Office", docs_url=None, redoc_url=None, openapi_url=None)
@@ -38,8 +38,7 @@ _llm: Optional[LLM] = None
 def vault() -> Vault:
     global _vault
     if _vault is None:
-        _vault = Vault()
-        audit.set_key(_vault.subkey("audit"))
+        _vault = open_vault()
     return _vault
 
 
@@ -129,6 +128,12 @@ def require(permission: str = "view"):
             raise HTTPException(403, "Your role does not allow this.")
         return Ctx(user, csrf, client_ip(request))
     return dep
+
+
+def check_client(ctx: "Ctx", cid: int) -> None:
+    with session() as conn:
+        if not security.can_see_client(conn, ctx.user, cid):
+            raise HTTPException(403, "This client is not assigned to you.")
 
 
 def page(request: Request, name: str, ctx: Optional[Ctx], **data):
@@ -226,13 +231,18 @@ def change_password(request: Request, current: str = Form(...), new: str = Form(
 def admin(request: Request, ctx: Ctx = Depends(require("admin"))):
     with session() as conn:
         users = conn.execute("SELECT * FROM users ORDER BY role, username").fetchall()
-        log_rows = conn.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 200").fetchall()
+        all_clients = conn.execute("SELECT id, code, name FROM clients WHERE active = 1 ORDER BY name").fetchall()
+        assigned = {}
+        for r in conn.execute("SELECT user_id, client_id FROM user_clients"):
+            assigned.setdefault(r[0], set()).add(r[1])
+        log_rows = conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 200").fetchall()
         ok, chain = audit.verify(conn)
     backups = []
     for folder in settings.backup_targets:
         if folder.exists():
             backups += [(f.name, str(folder), f.stat().st_size) for f in sorted(folder.glob("caoffice-*.caobk"))[-5:]]
-    return page(request, "admin.html", ctx, health=health_status(), users=users, log=log_rows, chain_ok=ok, chain=chain,
+    return page(request, "admin.html", ctx, health=health_status(), users=users, all_clients=all_clients,
+                assigned=assigned, log=log_rows, chain_ok=ok, chain=chain,
                 backups=backups, backup_key=backup.public_key_path().exists(), roles=list(security.PERMISSIONS))
 
 
@@ -263,6 +273,15 @@ def user_action(uid: int, action: str = Form(...), password: str = Form(""), ctx
             except AuthError as exc:
                 return flash("/admin", str(exc))
     return flash("/admin", "Done.")
+
+
+@app.post("/admin/users/{uid}/clients")
+async def user_clients(request: Request, uid: int, ctx: Ctx = Depends(require("admin"))):
+    form = await request.form()
+    ids = [int(x) for x in form.getlist("client")]
+    with session() as conn:
+        security.assign_clients(conn, uid, ids, form.get("all_clients") == "1", ctx.actor)
+    return flash("/admin", "Client access saved.")
 
 
 @app.post("/admin/backup")
@@ -296,6 +315,9 @@ def home(request: Request, ctx: Ctx = Depends(require("view"))):
                  (SELECT COUNT(*) FROM transactions t WHERE t.client_id = c.id AND t.in_suspense = 1
                      AND t.status IN ('posted','query_sent','answered')) AS in_suspense
                FROM clients c WHERE c.active = 1 ORDER BY c.name""").fetchall()
+        visible = security.visible_client_ids(conn, ctx.user)
+        if visible is not None:
+            clients = [c for c in clients if c["id"] in visible]
     try:
         tally_status = "Connected. Open companies: " + (", ".join(tally().companies()) or "none")
     except TallyError as exc:
@@ -306,12 +328,12 @@ def home(request: Request, ctx: Ctx = Depends(require("view"))):
 @app.post("/clients")
 def create_client(name: str = Form(...), tally_company: str = Form(...), pan: str = Form(""), gstin: str = Form(""),
                   whatsapp: str = Form(""), email: str = Form(""), pdf_passwords: str = Form(""),
-                  ctx: Ctx = Depends(require("prepare"))):
+                  entity_type: str = Form("proprietorship"), ctx: Ctx = Depends(require("prepare"))):
     pwds = [p.strip() for p in pdf_passwords.split(",") if p.strip()]
     try:
         with session() as conn:
             cid = workflow.add_client(conn, vault(), name, tally_company, whatsapp.strip(), email.strip(), pwds,
-                                      pan, gstin, actor=ctx.actor)
+                                      pan, gstin, actor=ctx.actor, entity_type=entity_type)
     except Exception as exc:
         return flash("/", f"Could not add client: {exc}")
     return flash(f"/client/{cid}", "Client added. Next: sync ledgers from Tally.")
@@ -319,6 +341,7 @@ def create_client(name: str = Form(...), tally_company: str = Form(...), pan: st
 
 @app.get("/client/{cid}", response_class=HTMLResponse)
 def client_page(request: Request, cid: int, tab: str = "review", ctx: Ctx = Depends(require("view"))):
+    check_client(ctx, cid)
     where = STATUS_FOR_TAB.get(tab, STATUS_FOR_TAB["review"])
     with session() as conn:
         try:
@@ -330,7 +353,7 @@ def client_page(request: Request, cid: int, tab: str = "review", ctx: Ctx = Depe
             f"""SELECT t.*, s.bank_ledger FROM transactions t JOIN statements s ON s.id = t.statement_id
                 WHERE t.client_id = ? AND {where} ORDER BY t.txn_date, t.id""", (cid,)).fetchall()
         stmts = conn.execute(
-            "SELECT s.*, f.original_name FROM statements s LEFT JOIN files f ON f.id = s.file_id "
+            "SELECT s.*, f.original_name FROM statements s LEFT JOIN documents f ON f.id = s.document_id "
             "WHERE s.client_id = ? ORDER BY s.id DESC LIMIT 10", (cid,)).fetchall()
         counts = {k: conn.execute(f"SELECT COUNT(*) FROM transactions t WHERE t.client_id = ? AND {w}",
                                   (cid,)).fetchone()[0] for k, w in STATUS_FOR_TAB.items()}
@@ -342,6 +365,7 @@ def client_page(request: Request, cid: int, tab: str = "review", ctx: Ctx = Depe
 
 @app.post("/client/{cid}/sync")
 def sync(cid: int, ctx: Ctx = Depends(require("prepare"))):
+    check_client(ctx, cid)
     try:
         with session() as conn:
             n = workflow.sync_ledgers(conn, tally(), cid, actor=ctx.actor)
@@ -363,6 +387,7 @@ def learn(cid: int, bank_ledger: str = Form(...), months: int = Form(12), ctx: C
 @app.post("/client/{cid}/statement")
 async def upload_statement(cid: int, bank_ledger: str = Form(...), file: UploadFile = File(...),
                            ctx: Ctx = Depends(require("prepare"))):
+    check_client(ctx, cid)
     raw = await file.read()
     name = Path(file.filename or "statement").name
     try:
@@ -386,6 +411,7 @@ def _llm_or_none() -> Optional[LLM]:
 
 @app.post("/client/{cid}/reclassify")
 def reclassify(cid: int, ctx: Ctx = Depends(require("prepare"))):
+    check_client(ctx, cid)
     """Ask the AI again about lines still in Suspense that nobody has approved yet."""
     totals = {"rule": 0, "ai": 0, "suspense": 0}
     with session() as conn:
@@ -399,6 +425,7 @@ def reclassify(cid: int, ctx: Ctx = Depends(require("prepare"))):
 
 @app.post("/client/{cid}/review")
 async def review(request: Request, cid: int, ctx: Ctx = Depends(require("prepare"))):
+    check_client(ctx, cid)
     form = await request.form()
     action = form.get("action")
     selected = [int(x) for x in form.getlist("sel")]
@@ -431,6 +458,7 @@ async def review(request: Request, cid: int, ctx: Ctx = Depends(require("prepare
 
 @app.post("/client/{cid}/post")
 def post(cid: int, ctx: Ctx = Depends(require("post"))):
+    check_client(ctx, cid)
     try:
         with session() as conn:
             result = workflow.post_approved(conn, tally(), cid, ctx.user)
@@ -444,6 +472,7 @@ def post(cid: int, ctx: Ctx = Depends(require("post"))):
 
 @app.post("/client/{cid}/tally-file")
 def tally_file(cid: int, ctx: Ctx = Depends(require("post"))):
+    check_client(ctx, cid)
     """Approved lines as a Tally import file, for when Tally is not reachable over the network."""
     with session() as conn:
         client = workflow.get_client(conn, cid)
@@ -460,6 +489,7 @@ def tally_file(cid: int, ctx: Ctx = Depends(require("post"))):
 
 @app.post("/client/{cid}/suspense-sheet")
 def suspense_sheet(cid: int, ctx: Ctx = Depends(require("prepare"))):
+    check_client(ctx, cid)
     with session() as conn:
         sheet, _message, n = workflow.suspense_pack(conn, cid, actor=ctx.actor)
         client = workflow.get_client(conn, cid)
@@ -471,6 +501,7 @@ def suspense_sheet(cid: int, ctx: Ctx = Depends(require("prepare"))):
 
 @app.get("/client/{cid}/suspense-message", response_class=HTMLResponse)
 def suspense_message(request: Request, cid: int, ctx: Ctx = Depends(require("prepare"))):
+    check_client(ctx, cid)
     with session() as conn:
         client = workflow.get_client(conn, cid)
         text = question_message(open_items(conn, cid), client["name"])
@@ -480,14 +511,15 @@ def suspense_message(request: Request, cid: int, ctx: Ctx = Depends(require("pre
 @app.post("/client/{cid}/answers")
 async def answers(cid: int, reply_text: str = Form(""), sheet: Optional[UploadFile] = File(None),
                   ctx: Ctx = Depends(require("prepare"))):
+    check_client(ctx, cid)
     sheet_bytes = await sheet.read() if sheet and sheet.filename else None
     try:
         with session() as conn:
             if sheet_bytes:
                 stored, digest = vault().store(sheet_bytes, sheet.filename)
                 from datetime import datetime
-                conn.execute("INSERT INTO files (client_id, kind, original_name, stored_name, sha256, size, uploaded_by, "
-                             "uploaded_at) VALUES (?, 'answer_sheet', ?, ?, ?, ?, ?, ?)",
+                conn.execute("INSERT OR IGNORE INTO documents (client_id, kind, original_name, stored_name, sha256, size, "
+                             "ingested_by, ingested_at) VALUES (?, 'query_reply', ?, ?, ?, ?, ?, ?)",
                              (cid, sheet.filename, stored, digest, len(sheet_bytes), ctx.actor,
                               datetime.now().isoformat(timespec="seconds")))
             res = workflow.record_answers(conn, llm(), cid, sheet_bytes, reply_text, actor=ctx.actor)
@@ -501,6 +533,7 @@ async def answers(cid: int, reply_text: str = Form(""), sheet: Optional[UploadFi
 
 @app.post("/client/{cid}/clear")
 async def clear(request: Request, cid: int, ctx: Ctx = Depends(require("post"))):
+    check_client(ctx, cid)
     form = await request.form()
     selected = [int(x) for x in form.getlist("sel")]
     with session() as conn:
@@ -573,8 +606,8 @@ async def api_inbox(request: Request, actor: str = Depends(require_api)):
         _move(path, "_needs_staff")
         return {"ok": False, "reason": f"{path.name}: not a statement file; moved to _needs_staff"}
     with session() as conn:
-        client = conn.execute("SELECT * FROM clients WHERE lower(name) = lower(?) AND active = 1",
-                              (path.parent.name,)).fetchone()
+        client = conn.execute("SELECT * FROM clients WHERE (lower(name) = lower(?) OR upper(code) = upper(?)) AND active = 1",
+                              (path.parent.name, path.parent.name)).fetchone()
         if client is None:
             _move(path, "_needs_staff")
             return {"ok": False, "reason": f"No client named '{path.parent.name}'. Folder name must match the client list."}

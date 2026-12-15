@@ -204,7 +204,7 @@ def test_full_bookkeeping_cycle(tmp_path, tally_url, vault):
     assert counts == {"rule": 1, "ai": 2, "suspense": 2}
 
     # The original file is kept encrypted, never in plain form.
-    f = conn.execute("SELECT * FROM files").fetchone()
+    f = conn.execute("SELECT * FROM documents").fetchone()
     assert (vault.files_dir / f["stored_name"]).read_bytes()[:2] != b"PK"
     assert vault.read(f["stored_name"]) == raw
 

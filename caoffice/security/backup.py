@@ -16,7 +16,6 @@ from __future__ import annotations
 import io
 import os
 import shutil
-import sqlite3
 import struct
 import tempfile
 import zipfile
@@ -107,12 +106,16 @@ def _decrypt_stream(src, dst, private: X25519PrivateKey) -> None:
 
 # ---------------------------------------------------------------- backup
 def _snapshot_db(target: Path) -> None:
-    src = sqlite3.connect(settings.db_path)
-    dst = sqlite3.connect(target)
-    with dst:
-        src.backup(dst)     # consistent copy even while staff are working
+    """Consistent copy of the live encrypted database, even while staff are working.
+    The copy stays encrypted with the same database key."""
+    from ..core import db
+
+    src = db.connect()
+    src.execute("PRAGMA wal_checkpoint(FULL)")
+    src.execute(f"ATTACH DATABASE ? AS snap KEY \"x'{db._KEY_HEX}'\"", (str(target),))
+    src.execute("SELECT sqlcipher_export('snap')")
+    src.execute("DETACH DATABASE snap")
     src.close()
-    dst.close()
 
 
 def make_backup(targets: list[Path] | None = None, keep: int | None = None) -> list[Path]:
