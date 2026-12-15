@@ -149,3 +149,14 @@ def test_answer_sheet_reads_only_answer_columns():
     buf = io.BytesIO()
     wb.save(buf)
     assert suspense.read_answer_sheet(buf.getvalue()) == {7: "tea and snacks | Raju tea stall"}
+
+
+def test_narration_cannot_become_excel_formula():
+    q = {"q": {"id": 1, "question": "=1+1", "answer": None},
+         "items": [{"id": 1, "txn_date": "2026-09-01", "narration": '=HYPERLINK("http://x","click")',
+                    "debit": 5.0, "credit": 0.0, "reference": "", "bank_ledger": "HDFC Bank"}]}
+    wb = load_workbook(io.BytesIO(suspense.question_sheet([q], "=cmd")))
+    for ws in wb.worksheets:
+        for row in ws.iter_rows():
+            for c in row:
+                assert c.data_type != "f", (ws.title, c.coordinate, c.value)

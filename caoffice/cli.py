@@ -73,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Restored into {out}. Set CAOFFICE_DATA_DIR={out / 'data'} and CAOFFICE_KEY_FILE={out / 'secrets' / 'master.key'}")
     elif cmd == "verify-log":
         with session() as conn:
-            ok, text = audit.verify(conn)
+            ok, text = audit.verify(conn, audit.anchor_file())
         print(text)
         return 0 if ok else 1
     elif cmd == "add-partner":

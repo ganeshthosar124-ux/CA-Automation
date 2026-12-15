@@ -103,7 +103,21 @@ def test_vault_roundtrip(vault):
 
 def test_offline_guards():
     assert is_local_url("http://localhost:11434") and is_local_url("http://192.168.1.20:9000")
-    assert is_local_url("http://TALLYSERVER:9000")
+    import socket
+    real = socket.getaddrinfo
+    def fake(host, *a, **k):
+        if host == "tallyserver":
+            return [(2, 1, 6, "", ("192.168.1.5", 0))]
+        if host == "evil.lan":
+            return [(2, 1, 6, "", ("93.184.216.34", 0))]
+        return real(host, *a, **k)
+    socket.getaddrinfo = fake
+    try:
+        assert is_local_url("http://TALLYSERVER:9000")
+        assert not is_local_url("http://evil.lan:9000")          # a name that resolves to the internet
+        assert not is_local_url("http://no-such-pc-xyz:9000")
+    finally:
+        socket.getaddrinfo = real
     assert not is_local_url("https://api.example.com") and not is_local_url("http://8.8.8.8")
     with pytest.raises(NotOfflineError):
         LocalLLM(url="https://some-cloud-ai.com")
@@ -271,3 +285,42 @@ def test_backup_manifest_and_morning_check(tmp_path, vault, monkeypatch):
     old = time.time() - 30 * 3600
     os.utime(newest, (old, old))
     assert jobs.morning_check() is False
+
+
+def test_tls_certificate_created_and_reused():
+    from cryptography import x509
+    from caoffice.security import tls
+    cert_file, key_file = tls.ensure_certificate()
+    cert = x509.load_pem_x509_certificate(cert_file.read_bytes())
+    san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    assert "localhost" in san.get_values_for_type(x509.DNSName)
+    first = cert_file.read_bytes()
+    assert tls.ensure_certificate()[0].read_bytes() == first      # not remade on every start
+
+
+def test_audit_log_concurrent_writers_and_tail_cut(tmp_path):
+    import threading
+    path = tmp_path / "chain.db"
+    db.connect(path).close()
+
+    def writer(name):
+        for i in range(25):
+            with db.session(path) as c:
+                audit.log(c, name, "tick", {"i": i})
+    threads = [threading.Thread(target=writer, args=(f"u{n}",)) for n in range(4)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    conn = db.connect(path)
+    ok, text = audit.verify(conn)
+    assert ok and "100 entries" in text, text
+    anchor = tmp_path / "anchor.json"
+    audit.write_anchor(conn, anchor)
+    assert audit.verify(conn, anchor)[0]
+    # Someone with the key removes the triggers and cuts the newest entries off the end.
+    conn.execute("DROP TRIGGER IF EXISTS audit_no_delete")
+    for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'audit_logs'").fetchall():
+        conn.execute(f"DROP TRIGGER {name}")
+    conn.execute("DELETE FROM audit_logs WHERE id > 95")
+    assert audit.verify(conn)[0]                         # the chain alone cannot see a cut tail
+    ok, text = audit.verify(conn, anchor)
+    assert not ok and "missing" in text

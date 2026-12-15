@@ -25,6 +25,8 @@ def nightly_backup() -> bool:
     started = datetime.now()
     try:
         written = backup.make_backup()
+        with session() as conn:
+            audit.write_anchor(conn)
         _record("nightly_backup", started, True, "Saved to " + "; ".join(str(p.parent) for p in written))
         return True
     except Exception as exc:          # recorded, never crashes the scheduler

@@ -53,6 +53,7 @@ class Settings:
     allowed_networks: str = field(default_factory=lambda: _env(
         "ALLOWED_NETWORKS", "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"))
     session_minutes: int = field(default_factory=lambda: int(_env("SESSION_MINUTES", "480")))
+    https: bool = field(default_factory=lambda: _env("HTTPS", "1") == "1")
     idle_minutes: int = field(default_factory=lambda: int(_env("IDLE_MINUTES", "15")))
     backup_time: str = field(default_factory=lambda: _env("BACKUP_TIME", "23:30"))
     backup_check_time: str = field(default_factory=lambda: _env("BACKUP_CHECK_TIME", "09:00"))
@@ -91,14 +92,20 @@ class Settings:
 def is_local_url(url: str) -> bool:
     """True if the URL points at this PC or a private office address (never the internet)."""
     host = (urlparse(url).hostname or "").lower()
-    if host in ("localhost",) or host.endswith(".local") or host.endswith(".lan"):
-        return True
+    if not host:
+        return False
     try:
-        ip = ipaddress.ip_address(host)
+        addresses = [ipaddress.ip_address(host)]
     except ValueError:
-        # A bare PC name such as "TALLYSERVER" resolves on the office network.
-        return "." not in host and host != ""
-    return ip.is_private or ip.is_loopback
+        # A PC name such as "TALLYSERVER": it must RESOLVE to an office address, whatever its spelling.
+        import socket
+        try:
+            addresses = [ipaddress.ip_address(info[4][0].split("%")[0])
+                         for info in socket.getaddrinfo(host, None)]
+        except (OSError, ValueError):
+            return False
+    return bool(addresses) and all((ip.is_private or ip.is_loopback) and not ip.is_unspecified
+                                   for ip in addresses)
 
 
 settings = Settings()

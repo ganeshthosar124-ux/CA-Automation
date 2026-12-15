@@ -50,6 +50,11 @@ def verify(txns, opening: Optional[float], closing: Optional[float]) -> list[Iss
         bal, dr, cr = paise(t.balance), paise(t.debit), paise(t.credit)
         if dr and cr:
             issues.append(Issue(i, t.source_page, t.source_row, "Line has both a debit and a credit."))
+        if dr < 0 or cr < 0:
+            issues.append(Issue(i, t.source_page, t.source_row,
+                                "Line has a negative amount: put withdrawals in Debit and deposits in Credit."))
+        if not dr and not cr:
+            issues.append(Issue(i, t.source_page, t.source_row, "Line has no amount."))
         if prev is not None and prev + cr - dr != bal:
             issues.append(Issue(i, t.source_page, t.source_row,
                                 f"Balance should be {rupees(prev + cr - dr)} but statement shows {rupees(bal)} "

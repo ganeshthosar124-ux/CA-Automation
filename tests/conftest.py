@@ -8,6 +8,7 @@ os.environ["CAOFFICE_KEY_FILE"] = os.path.join(_TMP, "secrets", "master.key")
 os.environ["BACKUP_DIRS"] = os.path.join(_TMP, "backups")
 os.environ["INBOX_DIR"] = os.path.join(_TMP, "Inbox")
 os.environ["OLLAMA_URL"] = "http://127.0.0.1:9"     # nothing listens: AI calls fail fast
+os.environ["HTTPS"] = "0"                          # TestClient speaks plain http
 
 import pytest  # noqa: E402
 

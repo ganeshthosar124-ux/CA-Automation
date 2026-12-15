@@ -92,11 +92,17 @@ def queries_with_items(conn: sqlite3.Connection, client_id: int, statuses=("draf
     return out
 
 
+def _text(value) -> str:
+    """Bank narrations (UPI remarks are typed by whoever pays) must never become Excel formulas."""
+    value = "" if value is None else str(value)
+    return "'" + value if value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
+
+
 def question_sheet(queries: list[dict], client_name: str) -> bytes:
     wb = Workbook()
     ws = wb.active
     ws.title = "Please answer"
-    ws.append([f"{client_name}: please tell us what these bank entries were for"])
+    ws.append([_text(f"{client_name}: please tell us what these bank entries were for")])
     ws["A1"].font = Font(bold=True, size=12)
     ws.append(["Type only in the yellow columns. One answer covers all the entries of that question."])
     ws.append(SHEET_COLUMNS)
@@ -108,7 +114,7 @@ def question_sheet(queries: list[dict], client_name: str) -> bytes:
         dates = ", ".join(sorted({date.fromisoformat(i["txn_date"]).strftime("%d-%m-%Y") for i in items}))
         total = sum(i["debit"] or i["credit"] for i in items)
         ws.append([g["q"]["id"], dates, len(items), round(total, 2), "Paid out" if items[0]["debit"] else "Received",
-                   items[0]["narration"], g["q"]["question"], g["q"]["answer"] or "", ""])
+                   _text(items[0]["narration"]), _text(g["q"]["question"]), _text(g["q"]["answer"]), ""])
     for col, width in zip("ABCDEFGHI", (7, 22, 8, 14, 10, 45, 50, 40, 30)):
         ws.column_dimensions[col].width = width
     for row in ws.iter_rows(min_row=4):
@@ -126,7 +132,7 @@ def question_sheet(queries: list[dict], client_name: str) -> bytes:
     for g in queries:
         for i in g["items"]:
             detail.append([g["q"]["id"], date.fromisoformat(i["txn_date"]).strftime("%d-%m-%Y"), i["debit"] or i["credit"],
-                           "Paid out" if i["debit"] else "Received", i["narration"]])
+                           "Paid out" if i["debit"] else "Received", _text(i["narration"])])
     detail.column_dimensions["E"].width = 70
     detail.protection.sheet = True
     buf = io.BytesIO()

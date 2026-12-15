@@ -5,7 +5,9 @@ strict browser security headers, no caching of client pages, everything written 
 """
 from __future__ import annotations
 
+import hmac
 import ipaddress
+import re
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -71,8 +73,8 @@ async def office_only(request: Request, call_next):
         allowed = ip == "testclient"     # the test runner
     if not allowed:
         return PlainTextResponse("Access only from the office network.", status_code=403)
-    length = request.headers.get("content-length")
-    if length and int(length) > settings.max_upload_mb * 1024 * 1024:
+    length = request.headers.get("content-length", "0")
+    if not length.isdigit() or int(length) > settings.max_upload_mb * 1024 * 1024:
         return PlainTextResponse(f"File too large (limit {settings.max_upload_mb} MB).", status_code=413)
     response = await call_next(request)
     response.headers.update({
@@ -123,7 +125,7 @@ def require(permission: str = "view"):
         user, csrf = found
         if request.method == "POST":
             form = await request.form()   # cached by Starlette; route parameters read the same form
-            if form.get("csrf") != csrf:
+            if not hmac.compare_digest(str(form.get("csrf") or ""), csrf):
                 raise HTTPException(403, "Form expired. Reload the page and try again.")
         if user.must_change_password and request.url.path not in ("/password", "/logout"):
             raise HTTPException(303, headers={"Location": "/password"})
@@ -139,10 +141,43 @@ def check_client(ctx: "Ctx", cid: int) -> None:
             raise HTTPException(403, "This client is not assigned to you.")
 
 
+def own_statement(conn, cid: int, sid: int) -> None:
+    """The statement must belong to the client in the address (no reaching another client's data)."""
+    if conn.execute("SELECT 1 FROM statements WHERE id = ? AND client_id = ?", (sid, cid)).fetchone() is None:
+        raise HTTPException(404)
+
+
+def own_txn(conn, cid: int, txn_id: int, sid: int | None = None) -> None:
+    row = conn.execute("SELECT client_id, statement_id FROM transactions WHERE id = ?", (txn_id,)).fetchone()
+    if row is None or row["client_id"] != cid or (sid is not None and row["statement_id"] != sid):
+        raise HTTPException(404)
+
+
+def too_big(data: bytes) -> bool:
+    return len(data) > settings.max_upload_mb * 1024 * 1024
+
+
+def attachment(name: str) -> str:
+    """Content-Disposition with a safe file name (client names may contain quotes etc.)."""
+    safe = re.sub(r'[^\w .,()&-]+', "_", name)[:120] or "file"
+    return f'attachment; filename="{safe}"; filename*=UTF-8\'\'{quote(name[:120])}'
+
+
 def page(request: Request, name: str, ctx: Optional[Ctx], **data):
     return templates.TemplateResponse(request, name, {"me": ctx.user if ctx else None,
                                                       "csrf": ctx.csrf if ctx else "",
                                                       "msg": request.query_params.get("msg", ""), **data})
+
+
+@app.get("/office-cert.crt")
+def office_cert():
+    """The server's public certificate, so staff PCs can trust it once (it holds no secret)."""
+    from ..security.tls import cert_paths
+    cert_file = cert_paths()[0]
+    if not cert_file.exists():
+        raise HTTPException(404)
+    return Response(cert_file.read_bytes(), media_type="application/x-x509-ca-cert",
+                    headers={"Content-Disposition": attachment("CA Office certificate.crt")})
 
 
 # ---------------------------------------------------------------- login / setup
@@ -164,7 +199,8 @@ def login(request: Request, username: str = Form(...), password: str = Form(...)
     except AuthError as exc:
         return page(request, "login.html", None, error=str(exc))
     resp = RedirectResponse("/password" if user.must_change_password else "/", status_code=303)
-    resp.set_cookie(COOKIE, token, httponly=True, samesite="strict", max_age=settings.session_minutes * 60)
+    resp.set_cookie(COOKIE, token, httponly=True, samesite="strict", secure=settings.https,
+                    max_age=settings.session_minutes * 60)
     return resp
 
 
@@ -239,7 +275,7 @@ def admin(request: Request, ctx: Ctx = Depends(require("admin"))):
         for r in conn.execute("SELECT user_id, client_id FROM user_clients"):
             assigned.setdefault(r[0], set()).add(r[1])
         log_rows = conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 200").fetchall()
-        ok, chain = audit.verify(conn)
+        ok, chain = audit.verify(conn, audit.anchor_file())
     backups = []
     for folder in settings.backup_targets:
         if folder.exists():
@@ -430,6 +466,8 @@ async def upload_statement(cid: int, bank_ledger: str = Form(...), file: UploadF
                            ctx: Ctx = Depends(require("prepare"))):
     check_client(ctx, cid)
     raw = await file.read()
+    if too_big(raw):
+        return flash(f"/client/{cid}", f"File too large (limit {settings.max_upload_mb} MB).")
     name = Path(file.filename or "statement").name
     with session() as conn:
         try:
@@ -539,7 +577,7 @@ def tally_file(cid: int, ctx: Ctx = Depends(require("post"))):
         audit.log(conn, ctx.actor, "export_tally_file", {"client_id": cid, "vouchers": len(vouchers)}, ctx.ip)
     xml = TallyClient.import_file_xml(client["tally_company"], vouchers)
     return Response(xml, media_type="application/xml",
-                    headers={"Content-Disposition": f'attachment; filename="{client["name"]} - vouchers.xml"'})
+                    headers={"Content-Disposition": attachment(f'{client["name"]} - vouchers.xml')})
 
 
 @app.post("/client/{cid}/suspense-sheet")
@@ -551,7 +589,7 @@ def suspense_sheet(cid: int, ctx: Ctx = Depends(require("prepare"))):
     if n == 0:
         return flash(f"/client/{cid}?tab=suspense", "Nothing in Suspense to ask about.")
     return Response(sheet, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    headers={"Content-Disposition": f'attachment; filename="{client["name"]} - entries to explain.xlsx"'})
+                    headers={"Content-Disposition": attachment(f'{client["name"]} - entries to explain.xlsx')})
 
 
 @app.get("/client/{cid}/suspense-message", response_class=HTMLResponse)
@@ -569,6 +607,8 @@ async def answers(cid: int, reply_text: str = Form(""), sheet: Optional[UploadFi
                   ctx: Ctx = Depends(require("prepare"))):
     check_client(ctx, cid)
     sheet_bytes = await sheet.read() if sheet and sheet.filename else None
+    if sheet_bytes and too_big(sheet_bytes):
+        return flash(f"/client/{cid}?tab=suspense", f"File too large (limit {settings.max_upload_mb} MB).")
     try:
         with session() as conn:
             if sheet_bytes:
@@ -596,6 +636,7 @@ async def clear(request: Request, cid: int, ctx: Ctx = Depends(require("post")))
     with session() as conn:
         for key, value in form.items():
             if key.startswith("resolved_") and value:
+                own_txn(conn, cid, int(key[9:]))
                 try:
                     workflow.set_resolved_ledger(conn, int(key[9:]), str(value), actor=ctx.actor)
                 except ValueError as exc:
@@ -663,6 +704,8 @@ async def map_columns(request: Request, cid: int, did: int, ctx: Ctx = Depends(r
             cmap[key] = int(v)
     with session() as conn:
         doc = conn.execute("SELECT * FROM documents WHERE id = ? AND client_id = ?", (did, cid)).fetchone()
+        if doc is None:
+            raise HTTPException(404)
         try:
             workflow.save_column_map(conn, cid, doc["bank_ledger"], cmap, ctx.actor)
         except Exception as exc:
@@ -697,6 +740,7 @@ def statement_fix(cid: int, sid: int, txn_id: int = Form(...), debit: float = Fo
                   balance: float = Form(...), reason: str = Form(...), ctx: Ctx = Depends(require("prepare"))):
     check_client(ctx, cid)
     with session() as conn:
+        own_txn(conn, cid, txn_id, sid)
         try:
             workflow.fix_row(conn, txn_id, debit, credit, balance, ctx.actor, reason)
         except ValueError as exc:
@@ -708,6 +752,7 @@ def statement_fix(cid: int, sid: int, txn_id: int = Form(...), debit: float = Fo
 def statement_recheck(cid: int, sid: int, ctx: Ctx = Depends(require("prepare"))):
     check_client(ctx, cid)
     with session() as conn:
+        own_statement(conn, cid, sid)
         issues = workflow.recheck_statement(conn, sid, ctx.actor)
         if not issues:
             workflow.classify_statement(conn, _llm_or_none(), sid, actor=ctx.actor)
@@ -720,6 +765,7 @@ def statement_recheck(cid: int, sid: int, ctx: Ctx = Depends(require("prepare"))
 def statement_accept(cid: int, sid: int, reason: str = Form(...), ctx: Ctx = Depends(require("approve"))):
     check_client(ctx, cid)
     with session() as conn:
+        own_statement(conn, cid, sid)
         try:
             workflow.accept_statement(conn, sid, ctx.user, reason)
         except ValueError as exc:
@@ -755,7 +801,7 @@ def health_status() -> dict:
     except Exception as exc:
         out["local_ai"] = f"not running ({exc.__class__.__name__})"
     with session() as conn:
-        out["activity_log"] = audit.verify(conn)[1]
+        out["activity_log"] = audit.verify(conn, audit.anchor_file())[1]
     newest = max((f for d in settings.backup_targets if d.exists() for f in d.glob("caoffice-*.caobk")),
                  key=lambda f: f.stat().st_mtime, default=None)
     out["last_backup"] = newest.name if newest else "none"
@@ -790,7 +836,12 @@ def main() -> None:
             from ..core.inbox import ensure_client_folders
             ensure_client_folders(code)
     start_background()
-    uvicorn.run(app, host=settings.host, port=settings.port, proxy_headers=False, server_header=False)
+    tls = {}
+    if settings.https:
+        from ..security.tls import ensure_certificate
+        cert_file, key_file = ensure_certificate()
+        tls = {"ssl_certfile": str(cert_file), "ssl_keyfile": str(key_file)}
+    uvicorn.run(app, host=settings.host, port=settings.port, proxy_headers=False, server_header=False, **tls)
 
 
 if __name__ == "__main__":

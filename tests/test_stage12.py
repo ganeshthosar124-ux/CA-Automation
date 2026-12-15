@@ -305,3 +305,12 @@ def test_live_watcher_picks_up_dropped_file(live_client, vault):
     with db.session() as conn:
         assert conn.execute("SELECT COUNT(*) FROM documents WHERE client_id = ? AND source = 'inbox'",
                             (cid,)).fetchone()[0] >= 1
+
+
+def test_gate_refuses_negative_or_empty_amounts():
+    from caoffice.parsers.verify import verify
+    from types import SimpleNamespace as T
+    rows = [T(debit=-100.0, credit=0.0, balance=1100.0, source_page=1, source_row=2),
+            T(debit=0.0, credit=0.0, balance=1100.0, source_page=1, source_row=3)]
+    problems = " ".join(i.problem for i in verify(rows, 1000.0, 1100.0))
+    assert "negative amount" in problems and "no amount" in problems
