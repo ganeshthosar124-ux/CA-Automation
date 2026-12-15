@@ -53,6 +53,9 @@ class Settings:
     allowed_networks: str = field(default_factory=lambda: _env(
         "ALLOWED_NETWORKS", "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"))
     session_minutes: int = field(default_factory=lambda: int(_env("SESSION_MINUTES", "480")))
+    idle_minutes: int = field(default_factory=lambda: int(_env("IDLE_MINUTES", "15")))
+    backup_time: str = field(default_factory=lambda: _env("BACKUP_TIME", "23:30"))
+    backup_check_time: str = field(default_factory=lambda: _env("BACKUP_CHECK_TIME", "09:00"))
     max_upload_mb: int = field(default_factory=lambda: int(_env("MAX_UPLOAD_MB", "50")))
 
     # ---- Tally (TallyPrime on the server PC: "acts as Both", port 9000)

@@ -17,6 +17,7 @@ from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
 
 from caoffice.core.config import settings
+from caoffice.security import dpapi
 
 
 class VaultError(RuntimeError):
@@ -30,17 +31,40 @@ def _restrict(path: Path) -> None:
         pass
 
 
+def _write_key(path: Path, key: bytes) -> None:
+    """On Windows the key is wrapped with DPAPI before it touches the disk."""
+    data = dpapi.PREFIX + base64.b64encode(dpapi.protect(key)) if dpapi.available() else key
+    tmp = path.with_suffix(".tmp")
+    tmp.write_bytes(data)
+    _restrict(tmp)
+    os.replace(tmp, path)
+
+
 def load_or_create_key(path: Path | None = None) -> bytes:
     path = Path(path or settings.key_file)
     if path.exists():
-        key = path.read_bytes().strip()
+        raw = path.read_bytes().strip()
+        if raw.startswith(dpapi.PREFIX):
+            if not dpapi.available():
+                raise VaultError("master.key is protected by Windows on another PC. Use the pen-drive copy.")
+            key = dpapi.unprotect(base64.b64decode(raw[len(dpapi.PREFIX):])).strip()
+        else:
+            key = raw
         Fernet(key)          # raises if the file is damaged
+        if not raw.startswith(dpapi.PREFIX) and dpapi.available():
+            _write_key(path, key)          # first start on Windows: wrap the plain key in place
         return key
     path.parent.mkdir(parents=True, exist_ok=True)
     key = Fernet.generate_key()
-    path.write_bytes(key)
-    _restrict(path)
+    _write_key(path, key)
     return key
+
+
+def export_plain_key(target: Path) -> Path:
+    """Plain copy of the key for the pen drive in the office safe."""
+    target = Path(target)
+    target.write_bytes(load_or_create_key())
+    return target
 
 
 class Vault:

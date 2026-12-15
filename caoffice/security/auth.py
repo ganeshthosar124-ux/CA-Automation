@@ -5,11 +5,15 @@ Roles:
   manager : approves and posts to Tally (audit manager); sees assigned clients
   staff   : prepares work (uploads, classifies, sets ledgers, drafts client questions); assigned clients
   viewer  : read only
-Passwords are stored as scrypt hashes. 5 wrong passwords lock the account for 15 minutes.
+Passwords are stored as Argon2id hashes (older scrypt hashes are upgraded at the next login).
+5 wrong passwords lock the account for 15 minutes. 15 minutes without activity signs a person out.
 """
 from __future__ import annotations
 
 import base64
+
+from argon2 import PasswordHasher, Type as Argon2Type
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 import hashlib
 import hmac
 import secrets
@@ -27,7 +31,11 @@ PERMISSIONS = {
 }
 MAX_FAILED = 5
 LOCK_MINUTES = 15
-_SCRYPT = dict(n=2 ** 14, r=8, p=1, dklen=32)
+_SCRYPT = dict(n=2 ** 14, r=8, p=1, dklen=32)      # old hashes only
+# Argon2id, RFC 9106 second recommended option (64 MiB, 3 passes): about 0.1-0.3 s on the office PC.
+_ARGON = PasswordHasher(time_cost=3, memory_cost=64 * 1024, parallelism=2, hash_len=32, salt_len=16,
+                        type=Argon2Type.ID)
+_DUMMY_HASH = _ARGON.hash("not-a-real-password-0000")
 
 
 class AuthError(Exception):
@@ -59,13 +67,25 @@ def check_strength(password: str) -> None:
 
 
 def hash_password(password: str) -> str:
-    salt = secrets.token_bytes(16)
-    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, **_SCRYPT)
-    return "scrypt$" + base64.b64encode(salt).decode() + "$" + base64.b64encode(digest).decode()
+    return _ARGON.hash(password)
+
+
+def needs_rehash(stored: str) -> bool:
+    if not stored.startswith("$argon2id$"):
+        return True
+    try:
+        return _ARGON.check_needs_rehash(stored)
+    except InvalidHashError:
+        return True
 
 
 def verify_password(password: str, stored: str) -> bool:
-    try:
+    if stored.startswith("$argon2"):
+        try:
+            return _ARGON.verify(stored, password)
+        except (VerifyMismatchError, VerificationError, InvalidHashError):
+            return False
+    try:                                   # scrypt hash from before Milestone 6
         _, salt_b64, digest_b64 = stored.split("$")
         digest = hashlib.scrypt(password.encode("utf-8"), salt=base64.b64decode(salt_b64), **_SCRYPT)
         return hmac.compare_digest(digest, base64.b64decode(digest_b64))
@@ -116,7 +136,7 @@ def set_active(conn: object, user_id: int, active: bool, actor: str) -> None:
 def authenticate(conn: object, username: str, password: str, ip: str = "") -> User:
     row = conn.execute("SELECT * FROM users WHERE username = ?", (username.strip().lower(),)).fetchone()
     # Same work whether or not the user exists, so timing does not reveal usernames.
-    ok = verify_password(password, row["password_hash"] if row else hash_password("x" * 12))
+    ok = verify_password(password, row["password_hash"] if row else _DUMMY_HASH)
     if row is None or not row["active"]:
         audit.log(conn, username[:40] or "?", "login_failed", "unknown or disabled user", ip)
         raise AuthError("Wrong username or password.")
@@ -132,6 +152,9 @@ def authenticate(conn: object, username: str, password: str, ip: str = "") -> Us
         audit.log(conn, row["username"], "login_failed", {"locked": bool(locked)}, ip)
         raise AuthError("Wrong username or password.")
     conn.execute("UPDATE users SET failed_logins = 0, locked_until = NULL WHERE id = ?", (row["id"],))
+    if needs_rehash(row["password_hash"]):
+        conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(password), row["id"]))
+        audit.log(conn, row["username"], "password_rehash", {"to": "argon2id"}, ip)
     audit.log(conn, row["username"], "login", "", ip)
     return _user(row)
 
@@ -162,11 +185,20 @@ def session_user(conn: object, token: str | None) -> tuple[User, str] | None:
     """(user, csrf) for a valid cookie, else None."""
     if not token:
         return None
+    th = _token_hash(token)
     row = conn.execute(
-        "SELECT u.*, s.csrf, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
-        (_token_hash(token),)).fetchone()
-    if row is None or not row["active"] or datetime.fromisoformat(row["expires_at"]) < _now():
+        "SELECT u.*, s.csrf, s.expires_at, s.last_seen FROM sessions s JOIN users u ON u.id = s.user_id "
+        "WHERE s.token_hash = ?", (th,)).fetchone()
+    now = _now()
+    if row is None or not row["active"]:
         return None
+    idle = now - datetime.fromisoformat(row["last_seen"])
+    if datetime.fromisoformat(row["expires_at"]) < now or idle > timedelta(minutes=settings.idle_minutes):
+        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (th,))
+        audit.log(conn, row["username"], "session_timeout", {"idle_minutes": round(idle.total_seconds() / 60)})
+        return None
+    if idle > timedelta(seconds=30):
+        conn.execute("UPDATE sessions SET last_seen = ? WHERE token_hash = ?", (now.isoformat(timespec="seconds"), th))
     return _user(row), row["csrf"]
 
 

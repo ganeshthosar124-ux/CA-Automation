@@ -1,6 +1,8 @@
 {% extends "base.html" %}
 {% block body %}
-<div class="card"><h2>Tally</h2><div>{{ tally_status }}</div></div>
+{% if backup_alert %}<div class="card" style="border:2px solid #c00;background:#fff0f0"><h2 class="err">Backup problem</h2>
+<div>{{ backup_alert }}</div><div class="small">Fix the drive or Google Drive folder, then use Admin &gt; Back up now.</div></div>{% endif %}
+<div class="card"><h2>Tally</h2><div>{{ tally_status }}</div>{% if last_backup %}<div class="small muted">Last backup: {{ last_backup.started_at[:16] }} {{ 'OK' if last_backup.ok else 'FAILED' }}</div>{% endif %}</div>
 <div class="card"><h2>Clients</h2>
 <table><tr><th>Code</th><th>Client</th><th>Tally company</th><th>To review</th><th>To post</th><th>In Suspense</th></tr>
 {% for c in clients %}<tr><td>{{ c.code }}</td><td><a href="/client/{{ c.id }}">{{ c.name }}</a></td><td>{{ c.tally_company }}</td>

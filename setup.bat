@@ -30,8 +30,8 @@ python -c "from caoffice.security.vault import load_or_create_key; load_or_creat
 
 echo.
 echo Done. Next:
-echo   1. Copy secrets\master.key to a pen drive and keep it in the safe.
-echo   2. Plug in the pen drive, then run:  .venv\Scripts\python -m caoffice backup-keys E:\caoffice_backup_private.pem
+echo   1. Plug in the pen drive, then run:  .venv\Scripts\python -m caoffice export-key E:\master.key   (keep it in the safe)
+echo   2. Then run:  .venv\Scripts\python -m caoffice backup-keys E:\caoffice_backup_private.pem
 echo   3. Double-click start.bat, open http://localhost:8000 on THIS PC and create the partner login.
 pause
 exit /b 0

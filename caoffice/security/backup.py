@@ -13,7 +13,9 @@ File format: b"CAOBK1" | 32-byte ephemeral X25519 public key | chunks of
 """
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import os
 import shutil
 import struct
@@ -129,22 +131,35 @@ def make_backup(targets: list[Path] | None = None, keep: int | None = None) -> l
         tmp = Path(tmp)
         _snapshot_db(tmp / "caoffice.db")
         plain = tmp / "backup.zip"
+        from .vault import load_or_create_key
+        manifest: dict[str, str] = {}
         with zipfile.ZipFile(plain, "w", zipfile.ZIP_DEFLATED) as z:
             z.write(tmp / "caoffice.db", "caoffice.db")
-            z.write(settings.key_file, "master.key")
+            manifest["caoffice.db"] = _sha256_file(tmp / "caoffice.db")
+            key = load_or_create_key()            # the plain key (the file on disk may be DPAPI-wrapped)
+            z.writestr("master.key", key)
+            manifest["master.key"] = hashlib.sha256(key).hexdigest()
             if settings.files_dir.exists():
-                for f in settings.files_dir.rglob("*.enc"):
-                    z.write(f, "files/" + f.relative_to(settings.files_dir).as_posix())
+                for f in sorted(settings.files_dir.rglob("*.enc")):
+                    name = "files/" + f.relative_to(settings.files_dir).as_posix()
+                    z.write(f, name)
+                    manifest[name] = _sha256_file(f)
+            z.writestr("manifest.json", json.dumps({"created": stamp, "sha256": manifest}, indent=1))
         sealed = tmp / f"caoffice-{stamp}.caobk"
         with open(plain, "rb") as s, open(sealed, "wb") as d:
             _encrypt_stream(s, d, public)
         plain.unlink()
+        outer = tmp / (sealed.name + ".sha256")       # checkable every morning without the private key
+        outer.write_text(f"{_sha256_file(sealed)}  {sealed.name}\n")
         written = []
         for folder in targets:
             try:
                 folder.mkdir(parents=True, exist_ok=True)
                 out = folder / sealed.name
                 shutil.copyfile(sealed, out)
+                shutil.copyfile(outer, folder / outer.name)
+                if _sha256_file(out) != _sha256_file(sealed):
+                    raise OSError("copy does not match")
                 written.append(out)
                 _prune(folder, keep if keep is not None else settings.backup_keep)
             except OSError:
@@ -163,6 +178,39 @@ def _prune(folder: Path, keep: int) -> None:
     files = sorted(folder.glob("caoffice-*.caobk"))
     for old in files[:-keep] if keep > 0 else []:
         old.unlink()
+        side = old.with_name(old.name + ".sha256")
+        if side.exists():
+            side.unlink()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_latest(targets: list[Path] | None = None, max_age_hours: float = 26) -> list[str]:
+    """Morning check without the private key: in every backup folder the newest backup must be recent
+    and match its SHA-256 file. Returns problems (empty = all good)."""
+    problems = []
+    now = datetime.now()
+    for folder in targets or settings.backup_targets:
+        files = sorted(Path(folder).glob("caoffice-*.caobk")) if Path(folder).exists() else []
+        if not files:
+            problems.append(f"No backup found in {folder}.")
+            continue
+        newest = files[-1]
+        age = (now - datetime.fromtimestamp(newest.stat().st_mtime)).total_seconds() / 3600
+        if age > max_age_hours:
+            problems.append(f"Newest backup in {folder} is {age:.0f} hours old ({newest.name}).")
+        side = newest.with_name(newest.name + ".sha256")
+        if not side.exists():
+            problems.append(f"{newest.name} in {folder} has no SHA-256 file.")
+        elif side.read_text().split()[0] != _sha256_file(newest):
+            problems.append(f"{newest.name} in {folder} does not match its SHA-256: the copy is damaged.")
+    return problems
 
 
 # ---------------------------------------------------------------- restore
@@ -184,6 +232,13 @@ def verify_backup(backup_file: Path, private_key_file: Path, passphrase: str) ->
     if bad:
         raise BackupError(f"Damaged entry in backup: {bad}")
     names = z.namelist()
+    if "manifest.json" in names:
+        manifest = json.loads(z.read("manifest.json"))["sha256"]
+        for name, digest in manifest.items():
+            if hashlib.sha256(z.read(name)).hexdigest() != digest:
+                raise BackupError(f"{name} in the backup does not match the manifest.")
+        if set(manifest) != {n for n in names if n != "manifest.json"}:
+            raise BackupError("The backup's file list does not match its manifest.")
     return f"Backup OK: database + {sum(n.startswith('files/') for n in names)} client files."
 
 

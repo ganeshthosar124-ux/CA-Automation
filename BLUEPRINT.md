@@ -90,8 +90,24 @@ This keeps two same-day lines with the same amount and no reference apart.
 * New ledgers while clearing Suspense: only a partner can create one, and only under a group that
   exists in Tally. Each one is logged.
 
-## Gaps against the spec, closed one milestone at a time
+## Milestone 6: stage 6 (done)
 
-6. **Stage 6:** Argon2id passwords, a 15-minute idle timeout, client-level access, a log that cannot be
-   changed or deleted, the key protected by Windows DPAPI, and an 11:30 PM backup with a SHA-256
-   manifest and a morning alert if it failed.
+* Passwords: Argon2id (64 MiB, 3 passes). Old scrypt hashes are upgraded at the next login. 5 wrong
+  tries lock the account for 15 minutes.
+* Sessions: 15 minutes without activity signs a person out (IDLE_MINUTES). There is an 8-hour
+  absolute limit. Cookies are HttpOnly and SameSite=Strict, and only their hash is stored.
+* Roles partner / manager / staff / viewer, with client-level access (staff see only their assigned
+  clients). The activity log is hash-chained, and database triggers refuse any change or deletion.
+* `security/dpapi.py`: on Windows, master.key is wrapped with DPAPI for the Windows user running the
+  tool. A copied key file is useless on another PC or account. `export-key` writes the plain copy for
+  the pen drive.
+* `core/jobs.py`: an 11:30 PM encrypted backup to every backup folder (local plus Google Drive). Each
+  backup holds a SHA-256 manifest of every file inside, and a `.sha256` file sits beside it. At 9:00
+  AM a check confirms every folder has a fresh copy that matches its SHA-256. If not, partners see a
+  red alert on the home page until a good backup is made.
+
+## Next
+
+All 6 milestones of the master spec are built. Next: install on the office PC (Dropbox + Tally there),
+then the compliance plugins (GST, TDS, ITR and tax audit, ROC) on BaseCompliancePlugin.
+

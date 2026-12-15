@@ -289,13 +289,14 @@ async def user_clients(request: Request, uid: int, ctx: Ctx = Depends(require("a
 
 @app.post("/admin/backup")
 def backup_now(ctx: Ctx = Depends(require("admin"))):
-    try:
-        written = backup.make_backup()
-    except backup.BackupError as exc:
-        return flash("/admin", str(exc))
+    from ..core import jobs
+    ok = jobs.nightly_backup()
+    if ok:
+        jobs.morning_check()
     with session() as conn:
-        audit.log(conn, ctx.actor, "backup", {"files": [str(p) for p in written]}, ctx.ip)
-    return flash("/admin", f"Backup saved to {len(written)} place(s).")
+        last = conn.execute("SELECT * FROM job_runs WHERE job = 'nightly_backup' ORDER BY id DESC LIMIT 1").fetchone()
+        audit.log(conn, ctx.actor, "backup", {"ok": ok}, ctx.ip)
+    return flash("/admin", ("Backup done. " if ok else "Backup FAILED: ") + last["message"])
 
 
 # ---------------------------------------------------------------- clients
@@ -325,7 +326,12 @@ def home(request: Request, ctx: Ctx = Depends(require("view"))):
         tally_status = "Connected. Open companies: " + (", ".join(tally().companies()) or "none")
     except TallyError as exc:
         tally_status = str(exc)
-    return page(request, "home.html", ctx, clients=clients, tally_status=tally_status)
+    from ..core import jobs
+    with session() as conn:
+        backup_alert = jobs.current_alert(conn) if ctx.user.can("admin") or ctx.user.can("approve") else None
+        last_backup = conn.execute("SELECT * FROM job_runs WHERE job = 'nightly_backup' ORDER BY id DESC LIMIT 1").fetchone()
+    return page(request, "home.html", ctx, clients=clients, tally_status=tally_status, backup_alert=backup_alert,
+                last_backup=last_backup)
 
 
 @app.post("/clients")
@@ -769,6 +775,8 @@ def start_background() -> tuple:
     scheduler = BackgroundScheduler(timezone="Asia/Kolkata")
     scheduler.add_job(ingestor.scan_sources, "interval", minutes=settings.source_scan_minutes, id="dropbox_scan",
                       next_run_time=datetime.now(), max_instances=1, coalesce=True)
+    from ..core import jobs
+    jobs.schedule(scheduler)
     scheduler.start()
     return observer, scheduler
 

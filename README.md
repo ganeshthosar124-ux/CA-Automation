@@ -17,7 +17,7 @@ list, then client answers, then clearing the suspense in Tally).
 | Maker-checker | **Staff** upload, classify and prepare. Only a **partner** approves, posts to Tally or clears Suspense. Approved lines are locked. |
 | Encrypted files | Every statement and answer sheet is stored encrypted. Files dropped in `Vault_Inbox` are deleted once encrypted. Dropbox folders are only read, never changed. Statement PDF passwords are encrypted too. |
 | Tamper-proof activity log | Every action records who, what, when and from which PC. The entries are chained with a secret key, so editing the database by hand shows up in the log check. |
-| Encrypted backups | Nightly to every backup folder (local disk and Google Drive), keeping the last 30. They can only be opened with the backup private key and passphrase, which are kept **off** the server. |
+| Encrypted backups | Every night at 11:30 PM to every backup folder (local disk and Google Drive), keeping the last 30. They can only be opened with the backup private key and passphrase, which are kept **off** the server. |
 | Browser hardening | CSRF tokens on every form, strict security headers, and no caching of client pages. |
 
 Also recommended: turn on **BitLocker** on the server PC's drive (Windows Pro, free).
@@ -26,7 +26,9 @@ Also recommended: turn on **BitLocker** on the server PC's drive (Windows Pro, f
 
 1. Install **Python 3.12+** (python.org; tick "Add to PATH"), **Ollama** (ollama.com).
 2. Copy this folder to `D:\CAOffice`, then right-click `setup.bat` and choose *Run as administrator*.
-3. Copy `secrets\master.key` to a pen drive and keep it in the safe.
+3. Copy the master key to a pen drive and keep it in the safe:
+   `.venv\Scripts\python -m caoffice export-key E:\master.key`
+   (On the PC the key file itself is locked by Windows to this Windows user, so a copied file is useless.)
 4. Create the backup key, with the private half on the pen drive:
    `.venv\Scripts\python -m caoffice backup-keys E:\caoffice_backup_private.pem`
 5. In TallyPrime, go to F1 > Settings > Connectivity and set *TallyPrime acts as* to **Both**, port **9000**.
@@ -66,6 +68,8 @@ Also recommended: turn on **BitLocker** on the server PC's drive (Windows Pro, f
 ```
 python -m caoffice serve                          start the screen
 python -m caoffice backup                         backup now
+python -m caoffice check-backup                   check the newest copies match their SHA-256
+python -m caoffice export-key E:\master.key       plain key copy for the pen drive
 python -m caoffice verify-backup FILE KEYFILE     check a backup opens
 python -m caoffice restore FILE KEYFILE FOLDER    restore into an empty folder
 python -m caoffice verify-log                     check the activity log

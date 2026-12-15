@@ -26,7 +26,7 @@ def test_password_rules_and_login(conn):
         security.create_user(conn, "ravi", "Ravi", "staff", "onlyletterslong")
     uid = security.create_user(conn, "Ravi", "Ravi", "staff", "Office2026!x")
     stored = conn.execute("SELECT password_hash FROM users WHERE id = ?", (uid,)).fetchone()[0]
-    assert "Office2026" not in stored and stored.startswith("scrypt$")
+    assert "Office2026" not in stored and stored.startswith("$argon2id$")
     user = security.authenticate(conn, "RAVI", "Office2026!x")
     assert user.role == "staff" and user.must_change_password
     assert user.can("prepare") and not user.can("approve")
@@ -189,3 +189,85 @@ def test_client_codes_and_assignment(conn, vault):
     assert security.visible_client_ids(conn, staff) == [a]
     mgr = security.User(99, "m", "M", "manager", False)
     assert mgr.can("approve") and mgr.can("post") and not mgr.can("admin")
+
+
+# ---------------------------------------------------------------- Milestone 6
+def test_old_scrypt_hash_upgraded_to_argon2id(conn):
+    import base64, hashlib, secrets as _s
+    uid = security.create_user(conn, "old", "Old", "staff", "Office2026!x")
+    salt = _s.token_bytes(16)
+    old = "scrypt$" + base64.b64encode(salt).decode() + "$" + base64.b64encode(
+        hashlib.scrypt(b"Office2026!x", salt=salt, n=2 ** 14, r=8, p=1, dklen=32)).decode()
+    conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (old, uid))
+    security.authenticate(conn, "old", "Office2026!x")
+    stored = conn.execute("SELECT password_hash FROM users WHERE id = ?", (uid,)).fetchone()[0]
+    assert stored.startswith("$argon2id$") and "m=65536" in stored
+    assert security.authenticate(conn, "old", "Office2026!x").username == "old"
+
+
+def test_idle_timeout(conn, monkeypatch):
+    from datetime import datetime, timedelta
+    uid = security.create_user(conn, "idle", "Idle", "staff", "Office2026!x")
+    user = security.authenticate(conn, "idle", "Office2026!x")
+    token, _ = security.start_session(conn, user)
+    assert security.session_user(conn, token)
+    later = datetime.now() + timedelta(minutes=14)
+    monkeypatch.setattr(security, "_now", lambda: later)
+    assert security.session_user(conn, token)            # 14 min idle: still signed in, and activity noted
+    later2 = later + timedelta(minutes=14)
+    monkeypatch.setattr(security, "_now", lambda: later2)
+    assert security.session_user(conn, token)            # 14 more minutes since last activity: fine
+    later3 = later2 + timedelta(minutes=16)
+    monkeypatch.setattr(security, "_now", lambda: later3)
+    assert security.session_user(conn, token) is None     # 16 idle minutes: signed out
+    assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+
+
+def test_dpapi_wrapping_of_key_file(tmp_path, monkeypatch):
+    from caoffice.security import dpapi, vault as vault_mod
+    from cryptography.fernet import Fernet
+    monkeypatch.setattr(dpapi, "available", lambda: True)
+    monkeypatch.setattr(dpapi, "protect", lambda b: bytes(x ^ 0x5A for x in b))
+    monkeypatch.setattr(dpapi, "unprotect", lambda b: bytes(x ^ 0x5A for x in b))
+    plain = Fernet.generate_key()
+    kf = tmp_path / "master.key"
+    kf.write_bytes(plain)
+    assert vault_mod.load_or_create_key(kf) == plain
+    assert kf.read_bytes().startswith(b"DPAPI1:") and plain not in kf.read_bytes()   # wrapped in place
+    assert vault_mod.load_or_create_key(kf) == plain
+    monkeypatch.setattr(dpapi, "available", lambda: False)
+    with pytest.raises(vault_mod.VaultError):
+        vault_mod.load_or_create_key(kf)                  # copied to a PC without that Windows user
+
+
+def test_backup_manifest_and_morning_check(tmp_path, vault, monkeypatch):
+    import json, os, time, zipfile
+    from caoffice.core import jobs
+    priv = tmp_path / "usb" / "p.pem"
+    backup.make_backup_keys(priv, "correct horse battery")
+    folder = tmp_path / "gdrive"
+    monkeypatch.setattr(type(settings), "backup_targets", property(lambda self: [folder]))
+    assert jobs.morning_check() is False                  # nothing backed up yet
+    with db.session() as c:
+        assert "never run" in jobs.current_alert(c)
+    assert jobs.nightly_backup() is True
+    newest = sorted(folder.glob("*.caobk"))[-1]
+    assert (folder / (newest.name + ".sha256")).exists()
+    z = backup.open_backup(newest, priv, "correct horse battery")
+    manifest = json.loads(z.read("manifest.json"))["sha256"]
+    assert "caoffice.db" in manifest and "master.key" in manifest
+    assert "Backup OK" in backup.verify_backup(newest, priv, "correct horse battery")
+    assert jobs.morning_check() is True
+    with db.session() as c:
+        assert jobs.current_alert(c) is None
+    # A damaged copy is caught in the morning without the private key.
+    data = newest.read_bytes()
+    newest.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    assert jobs.morning_check() is False
+    with db.session() as c:
+        assert "damaged" in jobs.current_alert(c)
+    # An old backup (PC was off) is flagged too.
+    newest.write_bytes(data)
+    old = time.time() - 30 * 3600
+    os.utime(newest, (old, old))
+    assert jobs.morning_check() is False
