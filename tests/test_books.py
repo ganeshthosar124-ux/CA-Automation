@@ -43,6 +43,7 @@ class FakeTally(BaseHTTPRequestHandler):
     vouchers: dict[str, dict] = {}      # remote id -> voucher
     next_id = 100
     books_from = "20260401"
+    openings: dict[str, float] = {}         # extra opening balances set by a test (Tally sign: debit negative)
 
     @classmethod
     def reset(cls):
@@ -50,6 +51,7 @@ class FakeTally(BaseHTTPRequestHandler):
         cls.ledgers = dict(LEDGERS)
         cls.vouchers = {}
         cls.next_id = 100
+        cls.openings = {}
 
     def log_message(self, *a):  # silence
         pass
@@ -82,8 +84,10 @@ class FakeTally(BaseHTTPRequestHandler):
                 for name, amt in v["lines"]:
                     bal[name] = bal.get(name, 0.0) + amt
             opening = {"HDFC Bank": -100000.0}           # opening Dr 1,00,000 (debit is negative in Tally)
+            opening.update(FakeTally.openings)
             items = "".join(f'<LEDGER NAME="{escape(n)}"><CLOSINGBALANCE>{bal.get(n, 0.0) + opening.get(n, 0.0):.2f}'
-                            f'</CLOSINGBALANCE></LEDGER>' for n in FakeTally.ledgers)
+                            f'</CLOSINGBALANCE><OPENINGBALANCE>{opening.get(n, 0.0):.2f}</OPENINGBALANCE></LEDGER>'
+                            for n in FakeTally.ledgers)
             out = f"<ENVELOPE>{items}</ENVELOPE>"
         elif "<ID>VchIndex</ID>" in body:
             items = "".join(f'<VOUCHER><DATE>{v["date"]}</DATE><MASTERID>{v["id"]}</MASTERID><VOUCHERNUMBER>{v["id"] - 99}'
@@ -269,8 +273,8 @@ def test_full_bookkeeping_cycle(tmp_path, tally_url, vault):
     raw = hdfc_like_excel(tmp_path / "s.xlsx").read_bytes()
     sid, data = workflow.import_statement(conn, vault, llm, cid, "HDFC Bank", "s.xlsx", raw, actor="ravi")
     counts = workflow.classify_statement(conn, llm, sid)
-    # Rajesh from history; Mehta and SMS charges by AI; two unclear lines to Suspense.
-    assert counts == {"rule": 1, "ai": 2, "suspense": 2}
+    # Rajesh from history; SMS charges as a bank entry (no AI needed); Mehta by AI; two unclear lines to Suspense.
+    assert counts == {"rule": 2, "ai": 1, "suspense": 2}
 
     # The original file is kept encrypted, never in plain form.
     f = conn.execute("SELECT * FROM documents").fetchone()

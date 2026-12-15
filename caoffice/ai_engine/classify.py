@@ -47,6 +47,26 @@ def narration_key(narration: str) -> str:
 
 
 UPI_ID = re.compile(r"\b([a-z0-9._-]{2,}@[a-z]{2,})\b", re.I)
+# Bank PDFs wrap long narrations at a fixed width, often INSIDE the UPI id ("...@OKHDFCBAN K-..."), so
+# the id is looked for again with the line-wrap spaces taken out. HDFC/ICICI/SBI UPI narrations are
+# "UPI-<name>-<upi id>-<IFSC>-<ref>-<remark>"; an id may itself end in "-2" ("ravi45-2@oksbi").
+_VPA_NOSPACE = re.compile(r"(?:^|[-/:])([a-z0-9._]{2,}(?:-\d{1,3})?@[a-z]{2,})(?=[-/:]|$)")
+_UPI_NAME = re.compile(r"^\s*upi[-/]\s*(?:\d{6,}[-/])?([a-z][a-z .&']{2,}?)\s*[-/]", re.I)
+
+
+def upi_vpa(narration: str) -> str:
+    """The payer's / payee's UPI id, robust to line wraps, lower case; '' if none."""
+    m = _VPA_NOSPACE.search(re.sub(r"\s+", "", narration).lower())
+    if m:
+        return m.group(1)
+    m = UPI_ID.search(narration)
+    return m.group(1).lower() if m else ""
+
+
+def upi_name(narration: str) -> str:
+    """The name the bank prints in a UPI narration, e.g. 'RAHUL RAMSHANKAR GUP'; '' if none."""
+    m = _UPI_NAME.search(narration)
+    return " ".join(m.group(1).split()).title() if m else ""
 ACCOUNT_NO = re.compile(r"(?<!\d)(\d{9,18})(?!\d)")
 
 # Narrations that never identify the purpose on their own: always ask (tier 3).
@@ -64,14 +84,18 @@ def is_ambiguous(narration: str) -> bool:
     text = " ".join(narration.split())
     if any(p.search(text) for p in AMBIGUOUS):
         return True
-    return not narration_key(narration) and not UPI_ID.search(narration)
+    return not narration_key(narration) and not upi_vpa(narration)
 
 
 def identity_keys(narration: str) -> list[tuple[str, str]]:
     """(key_type, key) pairs, strongest first: UPI id, account number, party/narration words."""
     keys: list[tuple[str, str]] = []
+    vpa = upi_vpa(narration)
+    if vpa:
+        keys.append(("upi", vpa))
     for m in UPI_ID.findall(narration):
-        keys.append(("upi", m.lower()))
+        if m.lower() != vpa:
+            keys.append(("upi", m.lower()))
     for m in ACCOUNT_NO.findall(narration):
         if not re.fullmatch(r"(\d)\1+", m):
             keys.append(("account", m))
@@ -223,15 +247,87 @@ def ai_classify(llm: LLM, ledgers: list[Ledger], examples: list[tuple[str, str]]
 
 
 # ---------------------------------------------------------------- orchestration
+# Lines the BANK itself creates (charges, interest, FDs, govt schemes). Their meaning is fixed, so they
+# never need the AI or a client question: (pattern, direction, ledger names to look for, group words).
+BANK_ITEMS = [
+    (re.compile(r"\bfd\s*(booked|premat\s*principal|closure|renewal)|\b(td|term\s*deposit)\s*booked|"
+                r"\bfd\s*principal|sweep\s*(in|out)", re.I), None,
+     ("fixed deposit", "fixed deposits", "fd", "fd with hdfc bank", "bank fd"), ("deposits (asset)", "investments", "current assets")),
+    (re.compile(r"interest\s*paid|int\.?\s*pd|credit\s*interest|sb\s*int|\bfd\s*premat\s*int|"
+                r"int\s*on\s*fd|interest\s*credit", re.I), "cr",
+     ("bank interest", "interest received", "interest income", "interest on fd", "interest on savings",
+      "sb interest"), ("indirect incomes", "direct incomes")),
+    (re.compile(r"chrg|charges|\bmdr\b|sound\s*box\s*rental|edc\s*rental|instaalert|sms\s*(chg|charges)|"
+                r"\bamb\b|annual\s*fee|card\s*fee|cheque\s*book|stamp\s*duty|\bgst\b.*\bchg", re.I), None,
+     ("bank charges", "bank charges a/c", "bank charges & commission", "bank commission"), ("indirect expenses",)),
+    (re.compile(r"^\s*apy|atal\s*pension|\bpmsby|\bpmjjby|\bsby\d|\bjjby\d|ppf\s*dep|sukanya", re.I), "dr",
+     ("drawings", "drawings (personal expenses)", "drawings a/c", "capital account drawings"), ("capital account",)),
+]
+
+
+def bank_item(narration: str, is_debit: bool, ledgers: list[Ledger]) -> Optional[tuple[str, str]]:
+    """(ledger, what) for a bank-generated line, if the client's books have a suitable ledger."""
+    for rx, direction, names, groups in BANK_ITEMS:
+        if direction and direction != ("dr" if is_debit else "cr"):
+            continue
+        if not rx.search(narration):
+            continue
+        by_lower = {l.name.lower(): l.name for l in ledgers}
+        for n in names:
+            if n in by_lower:
+                return by_lower[n], names[0]
+        for l in ledgers:                  # e.g. "Bank Charges - HDFC" under Indirect Expenses
+            if names[0] in l.name.lower() and (not groups or l.parent.lower() in groups):
+                return l.name, names[0]
+        return None
+    return None
+
+
+def two_way_upi_ids(conn: sqlite3.Connection, client_id: int) -> set[str]:
+    """UPI ids the client has both paid AND received from: family, friends, own accounts, lenders.
+    Money from them is never assumed to be a sale."""
+    paid, got = set(), set()
+    for r in conn.execute("SELECT narration, debit FROM transactions WHERE client_id = ?", (client_id,)):
+        vpa = upi_vpa(r["narration"])
+        if vpa:
+            (paid if r["debit"] else got).add(vpa)
+    return paid & got
+
+
 def propose(conn: sqlite3.Connection, llm: Optional[LLM], client_id: int, bank_ledger: str,
-            ledgers: list[Ledger], lines: list[dict], entity_type: str = "") -> dict[int, Proposal]:
-    """lines: dicts with id, date, narration, debit, credit. Returns a proposal per line id."""
+            ledgers: list[Ledger], lines: list[dict], entity_type: str = "",
+            receipts_ledger: str = "", receipts_max: float = 0.0,
+            payments_ledger: str = "", payments_max: float = 0.0) -> dict[int, Proposal]:
+    """lines: dicts with id, date, narration, debit, credit. Returns a proposal per line id.
+    receipts_ledger / receipts_max: the client's 'small customer receipts' policy, set by a partner for
+    shops, salons and clinics paid by many walk-in customers over UPI. A UPI receipt up to receipts_max
+    from someone the client has never paid goes to that sales ledger instead of a client question."""
     by_name = {l.name: l for l in ledgers}
     proposals: dict[int, Proposal] = {}
     unresolved = []
     ambiguous: set[int] = set()
+    two_way = two_way_upi_ids(conn, client_id) if (receipts_ledger or payments_ledger) else set()
     for line in lines:
         is_debit = line["debit"] > 0
+        item = bank_item(line["narration"], is_debit, ledgers)
+        if item and item[0] != bank_ledger:
+            proposals[line["id"]] = Proposal(item[0], voucher_type_for(line["debit"], item[0], by_name), 0.95,
+                                             f"Entry made by the bank itself ({item[1]})", "rule")
+            continue
+        if (payments_ledger in by_name and is_debit and 0 < line["debit"] <= payments_max
+                and upi_vpa(line["narration"]) and upi_vpa(line["narration"]) not in two_way
+                and rule_match(conn, client_id, line["narration"], True) is None):
+            proposals[line["id"]] = Proposal(
+                payments_ledger, voucher_type_for(line["debit"], payments_ledger, by_name), 0.9,
+                f"Small UPI payment (up to Rs {payments_max:,.0f}): client's small-payments policy", "rule")
+            continue
+        if (receipts_ledger in by_name and not is_debit and 0 < line["credit"] <= receipts_max
+                and upi_vpa(line["narration"]) and upi_vpa(line["narration"]) not in two_way
+                and rule_match(conn, client_id, line["narration"], False) is None):
+            proposals[line["id"]] = Proposal(
+                receipts_ledger, "Receipt", 0.9,
+                f"Small UPI receipt (up to Rs {receipts_max:,.0f}) from a customer: client's sales policy", "rule")
+            continue
         if is_ambiguous(line["narration"]) and rule_match(conn, client_id, line["narration"], is_debit) is None:
             ambiguous.add(line["id"])
             continue

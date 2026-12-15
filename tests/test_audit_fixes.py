@@ -189,6 +189,7 @@ def test_transfer_between_own_banks_posts_one_contra(conn, vault, tally):
     workflow.set_ledger(conn, ta, "SBI Current")
     workflow.set_ledger(conn, tb, "HDFC Bank")
     workflow.approve(conn, [ta, tb], PARTNER)
+    FakeTally.openings = {"HDFC Bank": -10000.0, "SBI Current": 0.0}      # Tally openings match the statements
     before = len(FakeTally.vouchers)
     result = workflow.post_approved(conn, tally, cid, PARTNER)
     assert len(FakeTally.vouchers) - before == 1, result.messages          # one Contra, not two
@@ -290,3 +291,93 @@ def test_learn_history_checks_client_access():
     import inspect
     from caoffice.ui import web
     assert "check_client(ctx, cid)" in inspect.getsource(web.learn)
+
+
+# ---------------------------------------------------------------- Shan trial (16 Dec 2026)
+def test_posting_blocked_when_tally_opening_differs(conn, vault, tally):
+    """Shan's HDFC test: everything posted, then the tie-out was off by exactly the opening balance,
+    because the bank's opening had not been entered in Tally. Now this is caught BEFORE posting."""
+    cid = new_client(conn, vault)
+    workflow.sync_ledgers(conn, tally, cid)
+    csv = b"Opening Balance,3112.36\nDate,Narration,Debit,Credit,Balance\n01/04/2026,UPI-X-x1@okaxis-UTIB0-1-UPI,,150.00,3262.36\n"
+    sid, d = workflow.import_statement(conn, vault, None, cid, "HDFC Bank", "h.csv", csv)
+    tid = conn.execute("SELECT id FROM transactions WHERE statement_id = ?", (sid,)).fetchone()[0]
+    workflow.set_ledger(conn, tid, "Mehta Enterprises")
+    workflow.approve(conn, [tid], PARTNER)
+    FakeTally.openings = {"HDFC Bank": 0.0}
+    res = workflow.post_approved(conn, tally, cid, PARTNER)
+    assert res.created == 0 and "statement opens at Rs 3,112.36" in res.messages[0] and not FakeTally.vouchers
+    FakeTally.openings = {"HDFC Bank": -3112.36}           # opening entered in Tally (Dr)
+    res = workflow.post_approved(conn, tally, cid, PARTNER)
+    assert res.created == 1
+    assert conn.execute("SELECT tieout_diff FROM statements WHERE id = ?", (sid,)).fetchone()[0] == 0
+
+
+def test_wrapped_upi_ids_group_and_name_correctly():
+    from caoffice.ai_engine.classify import upi_name, upi_vpa
+    a = "UPI-27820100004714-HEEROAH45-2@OKHDFCBAN K-120923696506-UPI"
+    b = "UPI-27820100004714-HEEROAH45-2@OKHDFCBANK-120923718702-UPI"
+    assert upi_vpa(a) == upi_vpa(b) == "heeroah45-2@okhdfcbank"
+    c = "UPI-RAHUL RAMSHANKAR GUP-PAYTMQR6EOI8R@P TYS-YESB0PTMUPI-017899061305-PAYMENT FRO M PHONE"
+    assert upi_vpa(c) == "paytmqr6eoi8r@ptys" and upi_name(c) == "Rahul Ramshankar Gup"
+
+
+def test_small_customer_receipts_policy(conn, vault):
+    """A salon gets hundreds of Rs 100-500 UPI receipts from walk-in customers. With the partner's
+    policy they go to sales; a person the client also PAYS (family, own account) is still asked."""
+    from caoffice.ai_engine import classify
+    cid = new_client(conn, vault)
+    for name, parent in (("HDFC Bank", "Bank Accounts"), ("Salon Income", "Direct Incomes")):
+        conn.execute("INSERT INTO ledgers (client_id, name, parent) VALUES (?, ?, ?)", (cid, name, parent))
+    conn.execute("UPDATE clients SET receipts_ledger = 'Salon Income', receipts_max = 2000 WHERE id = ?", (cid,))
+    csv = (b"Opening Balance,1000.00\nDate,Narration,Debit,Credit,Balance\n"
+           b"01/04/2026,UPI-9511912802-TULSANI@NAVIAXIS-609136457863-PAID VIA NAVI UPI,,150.00,1150.00\n"
+           b"01/04/2026,UPI-27820100004714-HEEROAH45-2@OKHDFCBANK-120923696506-UPI,,1800.00,2950.00\n"
+           b"02/04/2026,UPI-HEEROAH-HEEROAH45-2@OKHDFC BANK-609-UPI,500.00,,2450.00\n"
+           b"03/04/2026,UPI-BIG CUSTOMER-BIG@OKSBI-6093-UPI,,5000.00,7450.00\n")
+    sid, d = workflow.import_statement(conn, vault, None, cid, "HDFC Bank", "h.csv", csv)
+    assert d.passed
+    workflow.classify_statement(conn, None, sid)
+    got = [r["ledger"] for r in conn.execute("SELECT ledger FROM transactions WHERE statement_id = ? ORDER BY id", (sid,))]
+    assert got == ["Salon Income", "Suspense Account", "Suspense Account", "Suspense Account"]
+
+
+def test_question_wording_single_day_and_upi_name(conn, vault):
+    from caoffice.plugins.bookkeeping import suspense
+    rows = [{"id": 1, "txn_date": "2026-04-01", "debit": 0.0, "credit": 2000.0, "draft_question": None,
+             "narration": "UPI-27820100004714-HEEROAH45-2@OKHDFCBAN K-120923696506-UPI"},
+            {"id": 2, "txn_date": "2026-04-01", "debit": 0.0, "credit": 1800.0, "draft_question": None,
+             "narration": "UPI-27820100004714-HEEROAH45-2@OKHDFCBANK-120923718702-UPI"}]
+    assert suspense.group_key(rows[0]) == suspense.group_key(rows[1])
+    q = suspense._question(rows)
+    assert q.startswith("On 01 Apr 2026 there were 2 receipts from heeroah45-2@okhdfcbank")
+
+
+def test_bank_generated_entries_need_no_ai_or_question():
+    from caoffice.ai_engine.classify import bank_item
+    from caoffice.tally_connector.client import Ledger
+    led = [Ledger("Bank Charges", "Indirect Expenses"), Ledger("Fixed Deposit - HDFC", "Deposits (Asset)"),
+           Ledger("Bank Interest", "Indirect Incomes"), Ledger("Drawings", "Capital Account")]
+    assert bank_item("SOUND BOX RENTAL APR26 IOD123", True, led)[0] == "Bank Charges"
+    assert bank_item("RVSL EDC RENTAL MAY26-IOD1", False, led)[0] == "Bank Charges"       # reversal of a charge
+    assert bank_item("AMB CHRG INCL GST AUG26-EPR1", True, led)[0] == "Bank Charges"
+    assert bank_item("FD BOOKED - 50301357723975 : SHAMSHAD", True, led)[0] == "Fixed Deposit - HDFC"
+    assert bank_item("IB FD PREMAT PRINCIPAL-50301357723975", False, led)[0] == "Fixed Deposit - HDFC"
+    assert bank_item("INTEREST PAID TILL 30-JUN-2026", False, led)[0] == "Bank Interest"
+    assert bank_item("APY0123_X_Y", True, led)[0] == "Drawings"
+    assert bank_item("UPI-RAVI-ravi@oksbi-UTIB0-1-UPI", True, led) is None
+    assert bank_item("SOUND BOX RENTAL APR26", True, [Ledger("Rent", "Indirect Expenses")]) is None  # no ledger: ask
+
+
+def test_small_payments_policy(conn, vault):
+    cid = new_client(conn, vault)
+    for name, parent in (("HDFC Bank", "Bank Accounts"), ("Drawings", "Capital Account")):
+        conn.execute("INSERT INTO ledgers (client_id, name, parent) VALUES (?, ?, ?)", (cid, name, parent))
+    conn.execute("UPDATE clients SET payments_ledger = 'Drawings', payments_max = 200 WHERE id = ?", (cid,))
+    csv = (b"Opening Balance,1000.00\nDate,Narration,Debit,Credit,Balance\n"
+           b"01/04/2026,UPI-DOMINOS-dominos@ptys-YESB0-1-UPI,150.00,,850.00\n"
+           b"02/04/2026,UPI-ACME-acme@oksbi-SBIN0-2-UPI,500.00,,350.00\n")
+    sid, d = workflow.import_statement(conn, vault, None, cid, "HDFC Bank", "h.csv", csv)
+    workflow.classify_statement(conn, None, sid)
+    got = [r["ledger"] for r in conn.execute("SELECT ledger FROM transactions WHERE statement_id = ? ORDER BY id", (sid,))]
+    assert got == ["Drawings", "Suspense Account"]

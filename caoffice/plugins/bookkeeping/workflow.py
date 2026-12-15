@@ -448,7 +448,9 @@ def classify_statement(conn: sqlite3.Connection, llm: Optional[LLM], statement_i
     lines = [{"id": r["id"], "date": r["txn_date"], "narration": r["narration"],
               "debit": r["debit"], "credit": r["credit"]} for r in rows]
     client = get_client(conn, st["client_id"])
-    proposals = classify.propose(conn, llm, st["client_id"], st["bank_ledger"], ledgers, lines, client["entity_type"])
+    proposals = classify.propose(conn, llm, st["client_id"], st["bank_ledger"], ledgers, lines, client["entity_type"],
+                                 client["receipts_ledger"] or "", client["receipts_max"] or 0.0,
+                                 client["payments_ledger"] or "", client["payments_max"] or 0.0)
     counts = {"rule": 0, "ai": 0, "suspense": 0}
     for txn_id, p in proposals.items():
         conn.execute(
@@ -571,6 +573,13 @@ def post_approved(conn: sqlite3.Connection, tally: TallyClient, client_id: int, 
         total.messages = ["Nothing was posted. " + p for p in pf.problems]
         return total
 
+    problems = opening_tie_in(conn, tally, company, rows)
+    if problems:
+        log(conn, actor, "POST_BLOCKED", entity_type="client", entity_id=client_id, new={"problems": problems})
+        total.errors = len(rows)
+        total.messages = ["Nothing was posted. " + p for p in problems]
+        return total
+
     days = [date.fromisoformat(r["txn_date"]) for r in rows]
     already = _index_by_tag(tally, company, days)
     now = datetime.now().isoformat(timespec="seconds")
@@ -640,6 +649,46 @@ def post_approved(conn: sqlite3.Connection, tally: TallyClient, client_id: int, 
                 f"Tie-out: {t['bank_ledger']} in Tally on {t['date']} is Rs {t['tally']:,.2f}, the statement says "
                 f"Rs {t['statement']:,.2f} (difference Rs {t['diff']:,.2f}). Check opening balance and other entries.")
     return total
+
+
+def opening_tie_in(conn: sqlite3.Connection, tally: TallyClient, company: str, rows) -> list[str]:
+    """Before posting, the bank ledger in Tally must stand at the statement's opening balance on the
+    statement's first day. If it does not (opening not entered in Tally, an earlier month missing, or
+    entries made by hand), posting would leave Tally wrong by that difference, so nothing is posted.
+    Checked once per bank, on the earliest statement in this batch."""
+    from caoffice.parsers.verify import paise, rupees
+    problems = []
+    first_by_bank: dict[str, sqlite3.Row] = {}
+    for sid in {r["statement_id"] for r in rows}:
+        st = conn.execute("SELECT * FROM statements WHERE id = ?", (sid,)).fetchone()
+        if st is None or not st["period_from"] or st["opening_balance"] is None:
+            continue
+        cur = first_by_bank.get(st["bank_ledger"])
+        if cur is None or st["period_from"] < cur["period_from"]:
+            first_by_bank[st["bank_ledger"]] = st
+    for bank, st in first_by_bank.items():
+        day = date.fromisoformat(st["period_from"])
+        # Lines of this bank already in Tally dated on/after the first day would be counted twice.
+        posted_earlier = conn.execute(
+            "SELECT 1 FROM transactions WHERE bank_account_id = ? AND status IN ('posted','query_sent','answered',"
+            "'cleared') AND txn_date >= ? AND statement_id != ? LIMIT 1",
+            (st["bank_account_id"], st["period_from"], st["id"])).fetchone()
+        if posted_earlier:
+            continue
+        try:
+            in_tally = tally.ledger_balance_before(company, bank, day)
+        except TallyError as exc:
+            problems.append(f"Could not read '{bank}' balance from Tally: {exc}")
+            continue
+        if in_tally is None:
+            continue
+        if paise(in_tally) != paise(st["opening_balance"]):
+            problems.append(
+                f"'{bank}' in Tally stands at Rs {rupees(paise(in_tally))} at the start of {day:%d-%m-%Y}, but the "
+                f"statement opens at Rs {rupees(paise(st['opening_balance']))} (difference "
+                f"Rs {rupees(paise(st['opening_balance']) - paise(in_tally))}). Enter the bank's opening balance in "
+                "Tally, or the missing earlier entries, then post again.")
+    return problems
 
 
 def transfer_pairs(conn: sqlite3.Connection, client_id: int, rows) -> dict[int, int]:

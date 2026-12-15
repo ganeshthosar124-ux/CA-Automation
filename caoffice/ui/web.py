@@ -800,10 +800,30 @@ def statement_accept(cid: int, sid: int, reason: str = Form(...), ctx: Ctx = Dep
 
 
 @app.post("/client/{cid}/settings")
-def client_settings(cid: int, source_folder: str = Form(""), ctx: Ctx = Depends(require("admin"))):
+def client_settings(cid: int, source_folder: str = Form(""), receipts_ledger: str = Form(""),
+                    receipts_max: str = Form(""), payments_ledger: str = Form(""), payments_max: str = Form(""),
+                    ctx: Ctx = Depends(require("admin"))):
     check_client(ctx, cid)
     folder = source_folder.strip()
     with session() as conn:
+        old_policy = conn.execute("SELECT receipts_ledger, receipts_max, payments_ledger, payments_max FROM clients "
+                                  "WHERE id = ?", (cid,)).fetchone()
+        names = {l.name for l in workflow.cached_ledgers(conn, cid)}
+        new_policy = {}
+        for kind, led, lim in (("receipts", receipts_ledger, receipts_max), ("payments", payments_ledger, payments_max)):
+            led = led.strip()
+            try:
+                limit = float(lim.replace(",", "")) if lim.strip() else 0.0
+            except ValueError:
+                return flash(f"/client/{cid}", f"The {kind} limit must be a number.")
+            if led and led not in names:
+                return flash(f"/client/{cid}", f"'{led}' is not a ledger in Tally for this client.")
+            new_policy[f"{kind}_ledger"], new_policy[f"{kind}_max"] = led or None, limit or None
+        if dict(old_policy) != new_policy:
+            conn.execute("UPDATE clients SET receipts_ledger = ?, receipts_max = ?, payments_ledger = ?, "
+                         "payments_max = ? WHERE id = ?", (*new_policy.values(), cid))
+            audit.log(conn, ctx.actor, "CLIENT_EDIT", entity_type="client", entity_id=cid,
+                      old=dict(old_policy), new=new_policy, reason="small receipts / payments policy")
         old = conn.execute("SELECT source_folder FROM clients WHERE id = ?", (cid,)).fetchone()[0]
         conn.execute("UPDATE clients SET source_folder = ? WHERE id = ?", (folder or None, cid))
         audit.log(conn, ctx.actor, "CLIENT_EDIT", entity_type="client", entity_id=cid,

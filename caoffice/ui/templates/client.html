@@ -43,6 +43,13 @@
 <form method="post" action="/client/{{ client.id }}/settings" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
 <div><label>Client's Dropbox folder on this PC (read only: files are copied in, never changed)</label>
 <input name="source_folder" value="{{ client.source_folder or '' }}" size="60" placeholder="C:\Users\...\Dropbox\Clients\{{ client.name }}"></div>
+<div><label>Small customer UPI receipts go to this sales ledger (shops, salons, clinics; leave blank to ask the client)</label>
+<input name="receipts_ledger" list="ledgers" value="{{ client.receipts_ledger or '' }}" size="30">
+up to Rs <input name="receipts_max" value="{{ '%.0f'|format(client.receipts_max) if client.receipts_max else '' }}" size="8" placeholder="2000"> per receipt.
+<span class="small muted">Never applied to anyone the client also pays (family, own accounts, lenders).</span></div>
+<div><label>Small UPI payments go to this ledger (e.g. Drawings or Shop Expenses; blank = ask the client)</label>
+<input name="payments_ledger" list="ledgers" value="{{ client.payments_ledger or '' }}" size="30">
+up to Rs <input name="payments_max" value="{{ '%.0f'|format(client.payments_max) if client.payments_max else '' }}" size="8" placeholder="200"> per payment.</div>
 <button class="secondary">Save</button></form></div>{% endif %}
 
 <datalist id="ledgers">{% for l in ledgers %}<option value="{{ l.name }}">{{ l.parent }}</option>{% endfor %}<option value="{{ suspense_ledger }}"></datalist>

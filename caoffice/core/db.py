@@ -295,6 +295,10 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("statements", "opening_source", "TEXT"),           # printed / previous statement / staff-confirmed
     ("statements", "duplicates_skipped", "INTEGER"),
     ("audit_flags", "level", "TEXT"),                  # alert / potential (a person confirms an issue)
+    ("clients", "receipts_ledger", "TEXT"),            # small customer UPI receipts -> this sales ledger
+    ("clients", "receipts_max", "REAL"),               # ... up to this amount per receipt
+    ("clients", "payments_ledger", "TEXT"),            # small UPI payments -> this ledger (partner's policy)
+    ("clients", "payments_max", "REAL"),
 ]
 
 

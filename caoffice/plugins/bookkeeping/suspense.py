@@ -21,7 +21,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill, Protection
 from pydantic import BaseModel, Field
 
-from caoffice.ai_engine.classify import UPI_ID, narration_key
+from caoffice.ai_engine.classify import narration_key, upi_name, upi_vpa
 from caoffice.ai_engine.ollama import LLM, text_block
 from caoffice.core.config import settings
 from caoffice.tally_connector.client import Ledger, LedgerLine, Voucher
@@ -41,8 +41,7 @@ def open_items(conn: sqlite3.Connection, client_id: int) -> list[sqlite3.Row]:
 
 
 def group_key(r) -> str:
-    upi = UPI_ID.search(r["narration"])
-    party = upi.group(1).lower() if upi else (narration_key(r["narration"]) or f"line-{r['id']}")
+    party = upi_vpa(r["narration"]) or narration_key(r["narration"]) or f"line-{r['id']}"
     return f"{'dr' if r['debit'] else 'cr'}:{party}"
 
 
@@ -57,9 +56,13 @@ def _question(items: list) -> str:
     total = sum(i["debit"] or i["credit"] for i in items)
     first, last = items[0]["txn_date"], items[-1]["txn_date"]
     verb = "payments to" if items[0]["debit"] else "receipts from"
-    who = narration_key(items[0]["narration"]) or "the same party"
-    return (f"Between {date.fromisoformat(first):%d %b} and {date.fromisoformat(last):%d %b %Y} there were "
-            f"{len(items)} {verb} '{who}' totalling Rs {total:,.2f}. What were these for?")
+    vpa = upi_vpa(items[0]["narration"])
+    name = upi_name(items[0]["narration"])
+    who = (f"{name} ({vpa})" if name and vpa else name or vpa or narration_key(items[0]["narration"])
+           or "the same party")
+    when = (f"On {date.fromisoformat(first):%d %b %Y}" if first == last else
+            f"Between {date.fromisoformat(first):%d %b} and {date.fromisoformat(last):%d %b %Y}")
+    return f"{when} there were {len(items)} {verb} {who} totalling Rs {total:,.2f}. What were these for?"
 
 
 def build_queries(conn: sqlite3.Connection, client_id: int) -> list[int]:

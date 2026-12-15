@@ -187,6 +187,21 @@ class TallyClient:
                 return round(-_amount(led.findtext("CLOSINGBALANCE")), 2)   # Tally: debit is negative
         return None
 
+    def ledger_balance_before(self, company: str, ledger: str, day: date) -> float | None:
+        """Balance of a ledger at the START of `day` (debit positive, as a bank shows it): the ledger's
+        opening for the financial year on its first day, else the closing of the day before."""
+        from datetime import timedelta
+        fy_start = date(day.year if day.month >= 4 else day.year - 1, 4, 1)
+        if day > fy_start:
+            return self.ledger_closing(company, ledger, fy_start, day - timedelta(days=1))
+        extra = f"<SVFROMDATE>{fy_start:%Y%m%d}</SVFROMDATE><SVTODATE>{fy_start:%Y%m%d}</SVTODATE>"
+        root = self._post(self._collection_request(company, "LedgerBalances", "Ledger", "NAME, OPENINGBALANCE",
+                                                   extra_vars=extra))
+        for led in root.iter("LEDGER"):
+            if (led.get("NAME") or led.findtext("NAME") or "") == ledger:
+                return round(-_amount(led.findtext("OPENINGBALANCE")), 2)
+        return None
+
     def voucher_index(self, company: str, from_date: date, to_date: date) -> list[TallyVoucher]:
         """Vouchers in a date range with their MASTERID, used to read back what was posted."""
         extra = (f"<SVFROMDATE>{from_date:%Y%m%d}</SVFROMDATE>"

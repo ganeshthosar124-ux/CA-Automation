@@ -19,7 +19,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
-from ..ai_engine.classify import narration_key
+from ..ai_engine.classify import narration_key, upi_vpa
 
 THRESHOLDS = {
     "cash_40a3_per_day": 10_000,          # s.40A(3): cash payment to a person in a day
@@ -35,6 +35,7 @@ THRESHOLDS = {
     "tds_194t_aggregate": 20_000,         # partner's salary/remuneration/interest/commission (from 1 Apr 2025)
     "capex": 25_000,                      # single outflow to an equipment/furniture vendor
     "duplicate_days": 7,
+    "duplicate_min_amount": 1_000,        # smaller repeats (tea, parking, a customer's weekly visit) are normal
 }
 
 FLAG_NAMES = {
@@ -219,7 +220,11 @@ def evaluate(rows: list[dict], history: list[dict] | None = None, entity_type: s
     # ---- duplicates: same amount and same party within 7 days
     by_key: dict[tuple, list[dict]] = defaultdict(list)
     for r in everything:
-        by_key[(round(r["debit"], 2), round(r["credit"], 2), narration_key(r["narration"]) or r["narration"][:30])].append(r)
+        # A duplicate PAYMENT is the risk (paid twice / entered twice). Receipts repeat naturally.
+        if not r["debit"] or r["debit"] < T["duplicate_min_amount"]:
+            continue
+        party = upi_vpa(r["narration"]) or narration_key(r["narration"]) or r["narration"][:30]
+        by_key[(round(r["debit"], 2), party)].append(r)
     for items in by_key.values():
         for a, b in zip(items, items[1:]):
             gap = (date.fromisoformat(b["txn_date"]) - date.fromisoformat(a["txn_date"])).days
