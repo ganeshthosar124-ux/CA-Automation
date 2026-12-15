@@ -16,8 +16,8 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from . import audit
-from .config import settings
+from caoffice.security import audit_log as audit
+from caoffice.core.config import settings
 
 PERMISSIONS = {
     "partner": {"view", "prepare", "approve", "post", "admin"},

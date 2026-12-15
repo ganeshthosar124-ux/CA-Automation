@@ -14,7 +14,7 @@ from xml.sax.saxutils import escape
 
 import httpx
 
-from ..config import is_local_url, settings
+from caoffice.core.config import is_local_url, settings
 
 
 class TallyError(RuntimeError):

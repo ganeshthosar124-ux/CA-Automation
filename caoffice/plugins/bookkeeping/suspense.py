@@ -16,9 +16,9 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from pydantic import BaseModel, Field
 
-from ..config import settings
-from ..ai import LLM, text_block
-from .tally import Ledger, LedgerLine, Voucher
+from caoffice.core.config import settings
+from caoffice.ai_engine.ollama import LLM, text_block
+from caoffice.tally_connector.client import Ledger, LedgerLine, Voucher
 
 SHEET_COLUMNS = ["Ref", "Date", "Amount (Rs)", "Money", "Bank narration",
                  "What was this for? (please fill)", "Party name / bill no. (please fill)"]

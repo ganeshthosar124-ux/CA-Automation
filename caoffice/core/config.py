@@ -23,7 +23,7 @@ def _load_dotenv(path: Path) -> None:
         os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]   # the install folder, e.g. C:\CAOffice
 _load_dotenv(ROOT / ".env")
 
 

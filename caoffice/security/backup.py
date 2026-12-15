@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from .config import settings
+from caoffice.core.config import settings
 
 MAGIC = b"CAOBK1"
 CHUNK = 4 * 1024 * 1024

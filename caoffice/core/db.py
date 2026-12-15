@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-from .config import settings
+from caoffice.core.config import settings
 
 SCHEMA = """
 -- ---------------------------------------------------------------- people & access

@@ -12,7 +12,7 @@ from typing import Optional
 
 from pypdf import PdfReader
 
-from .statements import StatementData, Txn, check_balances, parse_amount, parse_date
+from caoffice.parsers.statements import StatementData, Txn, check_balances, parse_amount, parse_date
 
 DATE_START = re.compile(r"^(\d{2}[/-]\d{2}[/-]\d{2,4})\s+(.*)$")
 AMT = r"-?[\d,]+\.\d{2}"

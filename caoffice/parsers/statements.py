@@ -19,7 +19,7 @@ import pikepdf
 from pydantic import BaseModel, Field
 from pypdf import PdfReader, PdfWriter
 
-from ..ai import LLM, image_block, pdf_block, text_block
+from caoffice.ai_engine.ollama import LLM, image_block, pdf_block, text_block
 
 PDF_PAGES_PER_CALL = 6
 

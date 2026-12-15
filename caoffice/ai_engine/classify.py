@@ -15,9 +15,9 @@ from typing import Iterable, Optional
 
 from pydantic import BaseModel, Field
 
-from ..config import settings
-from ..ai import LLM, text_block
-from .tally import Ledger, Voucher
+from caoffice.core.config import settings
+from caoffice.ai_engine.ollama import LLM, text_block
+from caoffice.tally_connector.client import Ledger, Voucher
 
 BANK_GROUPS = {"bank accounts", "bank od a/c", "bank occ a/c", "cash-in-hand"}
 
@@ -205,7 +205,7 @@ def propose(conn: sqlite3.Connection, llm: Optional[LLM], client_id: int, bank_l
 
 def build_voucher(txn: sqlite3.Row, bank_ledger: str, ledger: str, voucher_type: str) -> Voucher:
     """Bank line -> balanced Tally voucher. Tally: debit amounts negative, credit positive."""
-    from .tally import LedgerLine
+    from ..tally_connector.client import LedgerLine
 
     amount = txn["debit"] or txn["credit"]
     txn_date = date.fromisoformat(txn["txn_date"])

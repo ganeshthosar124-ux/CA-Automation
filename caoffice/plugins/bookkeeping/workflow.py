@@ -10,12 +10,14 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
-from . import classify, statements, suspense
-from ..ai import LLM
-from ..audit import log
-from ..config import settings
-from ..vault import Vault
-from .tally import ImportResult, Ledger, TallyClient
+from caoffice.ai_engine import classify
+from caoffice.parsers import statements
+from caoffice.plugins.bookkeeping import suspense
+from caoffice.ai_engine.ollama import LLM
+from caoffice.security.audit_log import log
+from caoffice.core.config import settings
+from caoffice.security.vault import Vault
+from caoffice.tally_connector.client import ImportResult, Ledger, TallyClient
 
 
 class PermissionDenied(Exception):

@@ -14,9 +14,11 @@ import getpass
 import sys
 from pathlib import Path
 
-from . import audit, backup, security
-from .db import session
-from .vault import Vault
+from caoffice.security import audit_log as audit
+from caoffice.security import backup
+from caoffice.security import auth as security
+from caoffice.core.db import session
+from caoffice.security.vault import Vault
 
 
 def _boot() -> Vault:
@@ -29,7 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     cmd = args.pop(0) if args else "help"
     if cmd == "serve":
-        from .web import main as serve
+        from .ui.web import main as serve
         serve()
         return 0
     _boot()

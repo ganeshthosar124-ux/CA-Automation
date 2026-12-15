@@ -14,16 +14,18 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
-from . import audit, backup, security
-from .ai import LLM, get_llm
-from .books import workflow
-from .books.classify import BANK_GROUPS
-from .books.suspense import open_items, question_message
-from .books.tally import TallyClient, TallyError
-from .config import settings
-from .db import session
-from .security import AuthError, User
-from .vault import Vault
+from caoffice.security import audit_log as audit
+from caoffice.security import backup
+from caoffice.security import auth as security
+from caoffice.ai_engine.ollama import LLM, get_llm
+from caoffice.plugins.bookkeeping import workflow
+from caoffice.ai_engine.classify import BANK_GROUPS
+from caoffice.plugins.bookkeeping.suspense import open_items, question_message
+from caoffice.tally_connector.client import TallyClient, TallyError
+from caoffice.core.config import settings
+from caoffice.core.db import session
+from caoffice.security.auth import AuthError, User
+from caoffice.security.vault import Vault
 
 COOKIE = "caoffice_session"
 app = FastAPI(title="CA Office", docs_url=None, redoc_url=None, openapi_url=None)
@@ -448,7 +450,7 @@ def tally_file(cid: int, ctx: Ctx = Depends(require("post"))):
         rows = conn.execute(
             """SELECT t.*, s.bank_ledger FROM transactions t JOIN statements s ON s.id = t.statement_id
                WHERE t.client_id = ? AND t.status = 'approved' ORDER BY t.txn_date, t.id""", (cid,)).fetchall()
-        from .books import classify
+        from ..ai_engine import classify
         vouchers = [classify.build_voucher(r, r["bank_ledger"], r["ledger"], r["voucher_type"]) for r in rows]
         audit.log(conn, ctx.actor, "export_tally_file", {"client_id": cid, "vouchers": len(vouchers)}, ctx.ip)
     xml = TallyClient.import_file_xml(client["tally_company"], vouchers)

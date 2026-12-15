@@ -16,7 +16,7 @@ from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from .config import settings
+from caoffice.core.config import settings
 
 
 class VaultError(RuntimeError):

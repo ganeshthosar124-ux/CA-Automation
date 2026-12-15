@@ -26,7 +26,7 @@ echo === 5/6 Local AI models (free, runs on this PC). Needs Ollama from ollama.c
 where ollama >nul 2>&1 && ( ollama pull qwen2.5:7b & ollama pull qwen2.5vl:7b ) || echo   Ollama not found: install it from https://ollama.com and run setup again.
 
 echo === 6/6 Encryption key and API key ===
-python -c "from caoffice.vault import load_or_create_key; load_or_create_key(); from caoffice.web import api_key; api_key()"
+python -c "from caoffice.security.vault import load_or_create_key; load_or_create_key(); from caoffice.ui.web import api_key; api_key()"
 
 echo.
 echo Done. Next:

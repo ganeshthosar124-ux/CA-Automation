@@ -12,7 +12,7 @@ from typing import Any, Protocol, TypeVar
 import httpx
 from pydantic import BaseModel
 
-from .config import is_local_url, settings
+from caoffice.core.config import is_local_url, settings
 
 T = TypeVar("T", bound=BaseModel)
 

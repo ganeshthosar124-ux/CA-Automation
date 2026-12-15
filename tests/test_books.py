@@ -12,12 +12,15 @@ import pandas as pd
 import pytest
 from openpyxl import load_workbook
 
-from caoffice import db
-from caoffice.books import classify, statements, suspense, workflow
-from caoffice.books.suspense import Resolution, Resolutions
-from caoffice.books.classify import AIChoice, AIChoices
-from caoffice.books.tally import LedgerLine, TallyClient, Voucher
-from caoffice.security import User
+from caoffice.core import db
+from caoffice.ai_engine import classify
+from caoffice.parsers import statements
+from caoffice.plugins.bookkeeping import suspense
+from caoffice.plugins.bookkeeping import workflow
+from caoffice.plugins.bookkeeping.suspense import Resolution, Resolutions
+from caoffice.ai_engine.classify import AIChoice, AIChoices
+from caoffice.tally_connector.client import LedgerLine, TallyClient, Voucher
+from caoffice.security.auth import User
 
 PARTNER = User(1, "ganesh", "Ganesh", "partner", False)
 STAFF = User(2, "ravi", "Ravi", "staff", False)
@@ -249,7 +252,7 @@ def test_full_bookkeeping_cycle(tmp_path, tally_url, vault):
     rule = classify.rule_match(conn, cid, "IMPS/556677/CASH DEP", False)
     assert rule is not None
 
-    from caoffice import audit
+    from caoffice.security import audit_log as audit
     ok, _ = audit.verify(conn)
     assert ok
 

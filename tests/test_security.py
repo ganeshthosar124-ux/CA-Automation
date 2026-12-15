@@ -5,11 +5,14 @@ import sqlite3
 
 import pytest
 
-from caoffice import audit, backup, db, security
-from caoffice.ai import LocalLLM, NotOfflineError
-from caoffice.books.tally import TallyClient, TallyError
-from caoffice.config import is_local_url, settings
-from caoffice.security import AuthError
+from caoffice.security import audit_log as audit
+from caoffice.security import backup
+from caoffice.core import db
+from caoffice.security import auth as security
+from caoffice.ai_engine.ollama import LocalLLM, NotOfflineError
+from caoffice.tally_connector.client import TallyClient, TallyError
+from caoffice.core.config import is_local_url, settings
+from caoffice.security.auth import AuthError
 
 
 @pytest.fixture

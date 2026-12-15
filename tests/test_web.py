@@ -6,8 +6,9 @@ import re
 import pytest
 from fastapi.testclient import TestClient
 
-from caoffice import db, security
-from caoffice.web import app
+from caoffice.core import db
+from caoffice.security import auth as security
+from caoffice.ui.web import app
 
 
 def csrf_of(html: str) -> str:
@@ -81,8 +82,8 @@ def test_outside_network_blocked():
 
 
 def test_inbox_api(web, tmp_path):
-    from caoffice.config import settings
-    from caoffice.web import api_key
+    from caoffice.core.config import settings
+    from caoffice.ui.web import api_key
     from tests.test_books import hdfc_like_excel
 
     with db.session() as conn:
