@@ -97,7 +97,11 @@ def test_backup_roundtrip(tmp_path, vault):
     vault.store(b"client file", "x.pdf")
     priv = tmp_path / "usb" / "backup_private.pem"
     backup.make_backup_keys(priv, "correct horse battery")
-    out = backup.make_backup([tmp_path / "b1", tmp_path / "missing-drive" / "x"], keep=2)
+    blocker = tmp_path / "not-a-drive"
+    blocker.write_text("a file, so no folder can be made under it")
+    with pytest.raises(backup.BackupError, match="NOT to"):
+        backup.make_backup([tmp_path / "b0", blocker / "x"], keep=2)
+    out = backup.make_backup([tmp_path / "b1"], keep=2)
     assert out
     blob = out[0].read_bytes()
     assert b"backup me" not in blob and b"client file" not in blob

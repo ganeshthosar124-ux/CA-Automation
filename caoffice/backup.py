@@ -148,6 +148,11 @@ def make_backup(targets: list[Path] | None = None, keep: int | None = None) -> l
                 continue        # e.g. external drive not plugged in; the others still get a copy
     if not written:
         raise BackupError("No backup folder could be written (is the backup drive connected?).")
+    missed = [str(t) for t in targets if not any(w.parent == t for w in written)]
+    if missed:
+        # Saved somewhere, but not everywhere: say so loudly instead of passing silently.
+        raise BackupError(f"Backup saved to {', '.join(str(w.parent) for w in written)} but NOT to "
+                          f"{', '.join(missed)} (drive not connected?).")
     return written
 
 
