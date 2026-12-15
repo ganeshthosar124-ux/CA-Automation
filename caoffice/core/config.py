@@ -41,7 +41,9 @@ class Settings:
     backup_dirs: str = field(default_factory=lambda: _env("BACKUP_DIRS", str(ROOT / "backups")))
     # Staff save client files here: Inbox\<Client name>\<file>. n8n hands each new file to the tool,
     # which encrypts it and deletes the plain copy.
-    inbox_dir: Path = field(default_factory=lambda: Path(_env("INBOX_DIR", str(ROOT / "Inbox"))))
+    inbox_dir: Path = field(default_factory=lambda: Path(_env("INBOX_DIR", str(ROOT / "Vault_Inbox"))))
+    # How often read-only client folders (Dropbox) are scanned for new statements, in minutes.
+    source_scan_minutes: int = field(default_factory=lambda: int(_env("SOURCE_SCAN_MINUTES", "10")))
     backup_keep: int = field(default_factory=lambda: int(_env("BACKUP_KEEP", "30")))
 
     # ---- web screen

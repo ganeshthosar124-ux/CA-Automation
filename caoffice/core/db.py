@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS clients (
     pan TEXT, gstin TEXT, tan TEXT, cin TEXT,
     whatsapp TEXT, email TEXT,
     pdf_passwords TEXT DEFAULT '',        -- encrypted with the master key
+    source_folder TEXT,                   -- read-only folder (e.g. Dropbox) watched for this client's statements
     active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT
 );
@@ -105,6 +106,7 @@ CREATE TABLE IF NOT EXISTS bank_accounts (
     tally_ledger TEXT NOT NULL,           -- bank ledger name in Tally
     bank_code TEXT,                       -- HDFC, ICICI, SBI, AXIS, KOTAK, YES, INDUSIND, PNB, BOB, OTHER
     account_last4 TEXT,
+    column_map TEXT,                      -- JSON column positions saved by staff (generic fallback)
     active INTEGER NOT NULL DEFAULT 1,
     UNIQUE (client_id, tally_ledger)
 );
@@ -124,6 +126,7 @@ CREATE TABLE IF NOT EXISTS documents (
     client_id INTEGER REFERENCES clients(id),
     fy_id INTEGER REFERENCES financial_years(id),
     kind TEXT NOT NULL,                   -- bank_statement, query_reply, bill, ...
+    bank_ledger TEXT,                     -- for bank statements: which Tally bank ledger
     original_name TEXT NOT NULL,
     stored_name TEXT NOT NULL UNIQUE,     -- encrypted file in the vault (never changed or deleted)
     sha256 TEXT NOT NULL,                 -- of the original bytes: blocks duplicates
@@ -137,6 +140,12 @@ CREATE TABLE IF NOT EXISTS documents (
     UNIQUE (client_id, sha256)
 );
 
+CREATE TABLE IF NOT EXISTS source_files (           -- files already taken from read-only folders (Dropbox)
+    path TEXT NOT NULL, mtime REAL NOT NULL, size INTEGER NOT NULL,
+    document_id INTEGER REFERENCES documents(id), seen_at TEXT NOT NULL,
+    PRIMARY KEY (path, mtime, size)
+);
+
 -- ================================================================ stage 2: statements
 CREATE TABLE IF NOT EXISTS statements (
     id INTEGER PRIMARY KEY,
@@ -147,6 +156,7 @@ CREATE TABLE IF NOT EXISTS statements (
     parser TEXT,                          -- which bank parser read it
     period_from TEXT, period_to TEXT,
     opening_balance REAL, closing_balance REAL,
+    printed_opening REAL, printed_closing REAL,   -- as printed by the bank (null if the bank prints none)
     total_debits REAL, total_credits REAL,
     balance_check TEXT,                   -- 'ok' or what failed
     gate TEXT NOT NULL DEFAULT 'passed' CHECK (gate IN ('passed','halted')),
@@ -199,7 +209,8 @@ CREATE TABLE IF NOT EXISTS transactions (
     needs_client_query INTEGER NOT NULL DEFAULT 0,
     draft_question TEXT,
     status TEXT NOT NULL DEFAULT 'needs_review',
-        -- needs_review -> approved -> posted (locked); suspense: posted -> query_sent -> answered -> cleared
+        -- halted (statement failed the balance gate) -> needs_review -> approved -> posted (locked);
+        -- suspense: posted -> query_sent -> answered -> cleared
     in_suspense INTEGER NOT NULL DEFAULT 0,
     prepared_by TEXT, approved_by TEXT,
     client_answer TEXT,
@@ -259,6 +270,16 @@ CREATE TABLE IF NOT EXISTS job_runs (             -- scheduler results (nightly 
     ok INTEGER, message TEXT
 );
 """
+
+
+# Columns added after a table was first created: (table, column, declaration). Added on start.
+ADDED_COLUMNS: list[tuple[str, str, str]] = [
+    ("clients", "source_folder", "TEXT"),
+    ("bank_accounts", "column_map", "TEXT"),
+    ("documents", "bank_ledger", "TEXT"),
+    ("statements", "printed_opening", "REAL"),
+    ("statements", "printed_closing", "REAL"),
+]
 
 
 class DatabaseKeyMissing(RuntimeError):
@@ -323,6 +344,9 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA busy_timeout = 30000")
     conn.executescript(SCHEMA)
+    for table, column, decl in ADDED_COLUMNS:
+        if column not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
     if conn.execute("SELECT value FROM schema_info WHERE key = 'version'").fetchone() is None:
         conn.execute("INSERT INTO schema_info (key, value) VALUES ('version', ?)", (str(SCHEMA_VERSION),))
     conn.commit()           # never hold a write lock just for opening

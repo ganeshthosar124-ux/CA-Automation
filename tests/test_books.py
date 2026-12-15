@@ -167,7 +167,8 @@ def test_balance_mismatch_is_reported(tmp_path):
     p = tmp_path / "bad.csv"
     p.write_text(csv)
     data = statements.read_statement(p, llm=None)
-    assert "do not match" in data.balance_check
+    assert data.balance_check.startswith("HALTED") and not data.passed
+    assert any(i.source_row == 3 and "should be 800.00" in i.problem for i in data.issues)
 
 
 def test_narration_key():

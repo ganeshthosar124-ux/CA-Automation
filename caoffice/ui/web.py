@@ -6,6 +6,8 @@ strict browser security headers, no caching of client pages, everything written 
 from __future__ import annotations
 
 import ipaddress
+import threading
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
@@ -336,7 +338,12 @@ def create_client(name: str = Form(...), tally_company: str = Form(...), pan: st
                                       pan, gstin, actor=ctx.actor, entity_type=entity_type)
     except Exception as exc:
         return flash("/", f"Could not add client: {exc}")
-    return flash(f"/client/{cid}", "Client added. Next: sync ledgers from Tally.")
+    with session() as conn:
+        code = conn.execute("SELECT code FROM clients WHERE id = ?", (cid,)).fetchone()[0]
+    from ..core.inbox import ensure_client_folders
+    ensure_client_folders(code)
+    return flash(f"/client/{cid}", f"Client added as {code}. Statements can be saved in Vault_Inbox\\{code}\\Bank_Statements. "
+                                   "Next: sync ledgers from Tally.")
 
 
 @app.get("/client/{cid}", response_class=HTMLResponse)
@@ -355,11 +362,13 @@ def client_page(request: Request, cid: int, tab: str = "review", ctx: Ctx = Depe
         stmts = conn.execute(
             "SELECT s.*, f.original_name FROM statements s LEFT JOIN documents f ON f.id = s.document_id "
             "WHERE s.client_id = ? ORDER BY s.id DESC LIMIT 10", (cid,)).fetchall()
+        waiting = conn.execute("SELECT * FROM documents WHERE client_id = ? AND status IN ('needs_password','failed') "
+                               "ORDER BY id DESC", (cid,)).fetchall()
         counts = {k: conn.execute(f"SELECT COUNT(*) FROM transactions t WHERE t.client_id = ? AND {w}",
                                   (cid,)).fetchone()[0] for k, w in STATUS_FOR_TAB.items()}
     banks = [l for l in ledgers if l.parent.lower() in BANK_GROUPS]
     return page(request, "client.html", ctx, client=client, ledgers=ledgers, banks=banks, rows=rows, tab=tab,
-                counts=counts, statements=stmts, needs_person=workflow.needs_person,
+                counts=counts, statements=stmts, waiting=waiting, needs_person=workflow.needs_person,
                 suspense_ledger=settings.suspense_ledger)
 
 
@@ -390,15 +399,23 @@ async def upload_statement(cid: int, bank_ledger: str = Form(...), file: UploadF
     check_client(ctx, cid)
     raw = await file.read()
     name = Path(file.filename or "statement").name
-    try:
-        with session() as conn:
+    with session() as conn:
+        try:
             sid, data = workflow.import_statement(conn, vault(), _llm_or_none(), cid, bank_ledger, name, raw,
                                                   actor=ctx.actor)
-            counts = workflow.classify_statement(conn, _llm_or_none(), sid, actor=ctx.actor)
-    except Exception as exc:  # shown to staff on screen
-        return flash(f"/client/{cid}", f"Could not read statement: {exc}")
-    return flash(f"/client/{cid}", f"{len(data.txns)} lines read. Balance check: {data.balance_check}. "
-                 f"From past entries: {counts['rule']}, by AI: {counts['ai']}, to Suspense: {counts['suspense']}.")
+        except ValueError as exc:                       # duplicate file
+            return flash(f"/client/{cid}", str(exc))
+        except workflow.NeedsPassword:
+            return flash(f"/client/{cid}", "This PDF is password-protected. Type the password under "
+                                           "'Files waiting' below.")
+        except workflow.DocumentFailed as exc:
+            return flash(f"/client/{cid}", f"Could not read the statement: {exc}. If it is Excel/CSV, use "
+                                           "'Map columns' under 'Files waiting'.")
+        counts = workflow.classify_statement(conn, _llm_or_none(), sid, actor=ctx.actor)
+    msg = _statement_msg(data)
+    if data.passed:
+        msg += f" From past entries: {counts['rule']}, by AI: {counts['ai']}, to Suspense: {counts['suspense']}."
+    return flash(f"/client/{cid}", msg)
 
 
 def _llm_or_none() -> Optional[LLM]:
@@ -553,110 +570,135 @@ async def clear(request: Request, cid: int, ctx: Ctx = Depends(require("post")))
     return flash(f"/client/{cid}?tab=cleared", msg)
 
 
-# ---------------------------------------------------------------- local API for n8n (this PC only, with a key)
-STATEMENT_TYPES = (".pdf", ".xlsx", ".xls", ".xlsm", ".csv", ".txt", ".jpg", ".jpeg", ".png", ".webp")
-
-
-def api_key() -> str:
-    path = settings.key_file.parent / "api.key"
-    if not path.exists():
-        import secrets as _s
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(_s.token_urlsafe(32))
-    return path.read_text().strip()
-
-
-def require_api(request: Request) -> str:
-    import hmac as _h
-    if client_ip(request) not in ("127.0.0.1", "::1", "testclient"):
-        raise HTTPException(403, "The automation API only answers this PC.")
-    if not _h.compare_digest(request.headers.get("x-api-key", ""), api_key()):
-        raise HTTPException(401, "Wrong API key.")
-    return "n8n"
-
-
-def _guess_bank(ledgers, filename: str) -> Optional[str]:
-    banks = [l.name for l in ledgers if l.parent.lower() in BANK_GROUPS]
-    if len(banks) == 1:
-        return banks[0]
-    name = filename.lower()
-    hits = [b for b in banks if any(w in name for w in b.lower().split()
-                                    if len(w) >= 3 and w not in ("bank", "a/c", "account", "current", "savings"))]
-    return hits[0] if len(hits) == 1 else None
-
-
-def _move(src: Path, folder: str) -> None:
-    dest = settings.inbox_dir / folder / src.parent.name
-    dest.mkdir(parents=True, exist_ok=True)
-    src.replace(dest / src.name)
-
-
-@app.post("/api/inbox")
-async def api_inbox(request: Request, actor: str = Depends(require_api)):
-    """n8n sends {"path": "<file inside Inbox\\Client name\\>"}. The file is encrypted into the tool,
-    then the plain copy is deleted. Anything the tool cannot handle goes to Inbox\\_needs_staff."""
-    body = await request.json()
-    path = Path(str(body.get("path", ""))).resolve()
-    inbox = settings.inbox_dir.resolve()
-    if inbox not in path.parents or not path.is_file():
-        raise HTTPException(400, "File is not inside the inbox folder.")
-    if path.parent.parent != inbox or path.parent.name.startswith("_"):
-        return {"ok": False, "skipped": True, "reason": "Files must be in Inbox\\<Client name>\\"}
-    if path.suffix.lower() not in STATEMENT_TYPES:
-        _move(path, "_needs_staff")
-        return {"ok": False, "reason": f"{path.name}: not a statement file; moved to _needs_staff"}
+# ---------------------------------------------------------------- stage 1-2: documents and the balance gate
+@app.post("/client/{cid}/documents/{did}/password")
+def document_password(cid: int, did: int, password: str = Form(...), remember: str = Form(""),
+                      ctx: Ctx = Depends(require("prepare"))):
+    check_client(ctx, cid)
     with session() as conn:
-        client = conn.execute("SELECT * FROM clients WHERE (lower(name) = lower(?) OR upper(code) = upper(?)) AND active = 1",
-                              (path.parent.name, path.parent.name)).fetchone()
-        if client is None:
-            _move(path, "_needs_staff")
-            return {"ok": False, "reason": f"No client named '{path.parent.name}'. Folder name must match the client list."}
-        bank = _guess_bank(workflow.cached_ledgers(conn, client["id"]), path.name)
-        if bank is None:
-            _move(path, "_needs_staff")
-            return {"ok": False, "client": client["name"],
-                    "reason": "Could not tell which bank this is. Put the bank name in the file name, or upload on screen."}
-        raw = path.read_bytes()
+        doc = conn.execute("SELECT * FROM documents WHERE id = ? AND client_id = ?", (did, cid)).fetchone()
+        if doc is None or doc["status"] != "needs_password":
+            raise HTTPException(404)
         try:
-            sid, data = workflow.import_statement(conn, vault(), _llm_or_none(), client["id"], bank, path.name, raw,
-                                                  actor=actor)
-            counts = workflow.classify_statement(conn, _llm_or_none(), sid, actor=actor)
+            sid, data = workflow.parse_document(conn, vault(), _llm_or_none(), did, extra_password=password,
+                                                actor=ctx.actor, remember_password=remember == "1")
+        except workflow.NeedsPassword:
+            return flash(f"/client/{cid}", "That password did not open the PDF.")
+        except workflow.DocumentFailed as exc:
+            return flash(f"/client/{cid}", f"Opened, but could not read it: {exc}")
+        if data.passed:
+            workflow.classify_statement(conn, _llm_or_none(), sid, actor=ctx.actor)
+    return flash(f"/client/{cid}", _statement_msg(data))
+
+
+def _statement_msg(data) -> str:
+    if data.passed:
+        return f"{len(data.txns)} lines read. Balance check passed to the paisa."
+    return (f"{len(data.txns)} lines read, but the balance check FAILED ({len(data.issues)} problem(s)). "
+            "The statement is on hold: see 'Statements on hold' below.")
+
+
+@app.get("/client/{cid}/documents/{did}/map", response_class=HTMLResponse)
+def map_columns_form(request: Request, cid: int, did: int, ctx: Ctx = Depends(require("prepare"))):
+    check_client(ctx, cid)
+    with session() as conn:
+        doc = conn.execute("SELECT * FROM documents WHERE id = ? AND client_id = ?", (did, cid)).fetchone()
+        client = workflow.get_client(conn, cid)
+    if doc is None or not doc["original_name"].lower().endswith((".xlsx", ".xls", ".xlsm", ".csv")):
+        raise HTTPException(404)
+    from ..parsers.statements import preview_rows
+    rows = preview_rows(vault().read(doc["stored_name"]), doc["original_name"])
+    width = max((len(r) for r in rows), default=0)
+    return page(request, "map_columns.html", ctx, client=client, doc=doc, rows=rows, width=width)
+
+
+@app.post("/client/{cid}/documents/{did}/map")
+async def map_columns(request: Request, cid: int, did: int, ctx: Ctx = Depends(require("prepare"))):
+    check_client(ctx, cid)
+    form = await request.form()
+    cmap = {"header_row": int(form.get("header_row", 0))}
+    for key in ("date", "narration", "debit", "credit", "amount", "drcr", "balance", "reference", "value_date"):
+        v = form.get(key, "")
+        if v != "":
+            cmap[key] = int(v)
+    with session() as conn:
+        doc = conn.execute("SELECT * FROM documents WHERE id = ? AND client_id = ?", (did, cid)).fetchone()
+        try:
+            workflow.save_column_map(conn, cid, doc["bank_ledger"], cmap, ctx.actor)
         except Exception as exc:
-            conn.rollback()
-            _move(path, "_needs_staff")
-            return {"ok": False, "client": client["name"], "reason": str(exc)}
-    path.unlink()   # the encrypted copy is now inside the tool
-    return {"ok": True, "client": client["name"], "bank_ledger": bank, "lines": len(data.txns),
-            "balance_check": data.balance_check, **counts}
+            return flash(f"/client/{cid}/documents/{did}/map", f"Map not valid: {exc}")
+        try:
+            sid, data = workflow.parse_document(conn, vault(), _llm_or_none(), did, actor=ctx.actor)
+        except (workflow.DocumentFailed, workflow.NeedsPassword) as exc:
+            return flash(f"/client/{cid}", f"Still could not read it: {exc}")
+        if data.passed:
+            workflow.classify_statement(conn, _llm_or_none(), sid, actor=ctx.actor)
+    return flash(f"/client/{cid}", "Column map saved for this bank account. " + _statement_msg(data))
 
 
-@app.get("/api/summary")
-def api_summary(actor: str = Depends(require_api)):
+@app.get("/client/{cid}/statements/{sid}", response_class=HTMLResponse)
+def statement_page(request: Request, cid: int, sid: int, ctx: Ctx = Depends(require("view"))):
+    check_client(ctx, cid)
     with session() as conn:
-        rows = conn.execute(
-            """SELECT c.name,
-                 SUM(t.status = 'needs_review') AS to_review, SUM(t.status = 'approved') AS to_post,
-                 SUM(t.in_suspense = 1 AND t.status IN ('posted','query_sent')) AS suspense_open,
-                 SUM(t.status = 'answered') AS answers_to_check
-               FROM clients c JOIN transactions t ON t.client_id = c.id GROUP BY c.id ORDER BY c.name""").fetchall()
-    items = [dict(r) for r in rows if any(r[k] for k in ("to_review", "to_post", "suspense_open", "answers_to_check"))]
-    return {"clients": items}
+        st = conn.execute("SELECT s.*, d.original_name FROM statements s LEFT JOIN documents d ON d.id = s.document_id "
+                          "WHERE s.id = ? AND s.client_id = ?", (sid, cid)).fetchone()
+        if st is None:
+            raise HTTPException(404)
+        issues = conn.execute("SELECT * FROM statement_issues WHERE statement_id = ? AND resolved_at IS NULL "
+                              "ORDER BY id", (sid,)).fetchall()
+        rows = conn.execute("SELECT * FROM transactions WHERE statement_id = ? ORDER BY id", (sid,)).fetchall()
+        client = workflow.get_client(conn, cid)
+    bad = {(i["source_page"], i["source_row"]) for i in issues}
+    return page(request, "statement.html", ctx, client=client, st=st, issues=issues, rows=rows, bad=bad)
 
 
-@app.post("/api/backup")
-def api_backup(actor: str = Depends(require_api)):
-    try:
-        written = backup.make_backup()
-    except backup.BackupError as exc:
-        return {"ok": False, "reason": str(exc)}
+@app.post("/client/{cid}/statements/{sid}/fix")
+def statement_fix(cid: int, sid: int, txn_id: int = Form(...), debit: float = Form(0), credit: float = Form(0),
+                  balance: float = Form(...), reason: str = Form(...), ctx: Ctx = Depends(require("prepare"))):
+    check_client(ctx, cid)
     with session() as conn:
-        audit.log(conn, actor, "backup", {"files": [str(p) for p in written]})
-    return {"ok": True, "files": [str(p) for p in written]}
+        try:
+            workflow.fix_row(conn, txn_id, debit, credit, balance, ctx.actor, reason)
+        except ValueError as exc:
+            return flash(f"/client/{cid}/statements/{sid}", str(exc))
+    return flash(f"/client/{cid}/statements/{sid}", "Line corrected. Click 'Check again'.")
 
 
-@app.get("/api/health")
-def api_health(actor: str = Depends(require_api)):
-    return health_status()
+@app.post("/client/{cid}/statements/{sid}/recheck")
+def statement_recheck(cid: int, sid: int, ctx: Ctx = Depends(require("prepare"))):
+    check_client(ctx, cid)
+    with session() as conn:
+        issues = workflow.recheck_statement(conn, sid, ctx.actor)
+        if not issues:
+            workflow.classify_statement(conn, _llm_or_none(), sid, actor=ctx.actor)
+    if issues:
+        return flash(f"/client/{cid}/statements/{sid}", f"Still {len(issues)} problem(s).")
+    return flash(f"/client/{cid}", "Balance check passed. The lines are now in 'Needs review'.")
+
+
+@app.post("/client/{cid}/statements/{sid}/accept")
+def statement_accept(cid: int, sid: int, reason: str = Form(...), ctx: Ctx = Depends(require("approve"))):
+    check_client(ctx, cid)
+    with session() as conn:
+        try:
+            workflow.accept_statement(conn, sid, ctx.user, reason)
+        except ValueError as exc:
+            return flash(f"/client/{cid}/statements/{sid}", str(exc))
+        workflow.classify_statement(conn, _llm_or_none(), sid, actor=ctx.actor)
+    return flash(f"/client/{cid}", "Statement accepted with your reason (recorded in the activity log).")
+
+
+@app.post("/client/{cid}/settings")
+def client_settings(cid: int, source_folder: str = Form(""), ctx: Ctx = Depends(require("admin"))):
+    check_client(ctx, cid)
+    folder = source_folder.strip()
+    with session() as conn:
+        old = conn.execute("SELECT source_folder FROM clients WHERE id = ?", (cid,)).fetchone()[0]
+        conn.execute("UPDATE clients SET source_folder = ? WHERE id = ?", (folder or None, cid))
+        audit.log(conn, ctx.actor, "CLIENT_EDIT", entity_type="client", entity_id=cid,
+                  old={"source_folder": old}, new={"source_folder": folder})
+    return flash(f"/client/{cid}", "Saved." + ("" if not folder or Path(folder).is_dir()
+                                                 else " Note: that folder is not visible on the server PC."))
 
 
 def health_status() -> dict:
@@ -681,12 +723,31 @@ def health_status() -> dict:
     return out
 
 
+def start_background() -> tuple:
+    """Folder watcher + scheduler. Started by main(), not on import (tests stay quiet)."""
+    from apscheduler.schedulers.background import BackgroundScheduler
+
+    from ..core.inbox import Ingestor, start_watcher
+
+    ingestor = Ingestor(vault(), get_llm)
+    threading.Thread(target=ingestor.scan_inbox, daemon=True).start()     # files dropped while we were off
+    observer = start_watcher(ingestor)
+    scheduler = BackgroundScheduler(timezone="Asia/Kolkata")
+    scheduler.add_job(ingestor.scan_sources, "interval", minutes=settings.source_scan_minutes, id="dropbox_scan",
+                      next_run_time=datetime.now(), max_instances=1, coalesce=True)
+    scheduler.start()
+    return observer, scheduler
+
+
 def main() -> None:
     import uvicorn
 
     vault()
-    settings.inbox_dir.mkdir(parents=True, exist_ok=True)
-    api_key()
+    with session() as conn:
+        for (code,) in conn.execute("SELECT code FROM clients WHERE active = 1"):
+            from ..core.inbox import ensure_client_folders
+            ensure_client_folders(code)
+    start_background()
     uvicorn.run(app, host=settings.host, port=settings.port, proxy_headers=False, server_header=False)
 
 

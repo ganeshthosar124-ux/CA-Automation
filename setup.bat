@@ -10,7 +10,7 @@ pip install -r requirements.txt || goto :fail
 echo === 2/6 Folders ===
 if not exist data mkdir data
 if not exist secrets mkdir secrets
-if not exist Inbox mkdir Inbox
+if not exist Vault_Inbox mkdir Vault_Inbox
 if not exist backups mkdir backups
 if not exist .env copy .env.example .env >nul
 
@@ -25,8 +25,8 @@ netsh advfirewall firewall add rule name="CA Office" dir=in action=allow protoco
 echo === 5/6 Local AI models (free, runs on this PC). Needs Ollama from ollama.com ===
 where ollama >nul 2>&1 && ( ollama pull qwen2.5:7b & ollama pull qwen2.5vl:7b ) || echo   Ollama not found: install it from https://ollama.com and run setup again.
 
-echo === 6/6 Encryption key and API key ===
-python -c "from caoffice.security.vault import load_or_create_key; load_or_create_key(); from caoffice.ui.web import api_key; api_key()"
+echo === 6/6 Encryption key ===
+python -c "from caoffice.security.vault import load_or_create_key; load_or_create_key()"
 
 echo.
 echo Done. Next:

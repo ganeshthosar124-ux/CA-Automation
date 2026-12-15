@@ -15,8 +15,34 @@
 <button>3. Read statement</button></form>
 <form method="post" action="/client/{{ client.id }}/reclassify"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">Ask AI again on unclear lines</button></form>
 </div>
-{% if statements %}<p class="small muted">Last statement: {{ statements[0].original_name }} ({{ statements[0].period_from }} to {{ statements[0].period_to }}). Balance check: {{ statements[0].balance_check }}</p>{% endif %}
+<p class="small muted">Client code <b>{{ client.code }}</b>: staff can also save statements in <code>Vault_Inbox\{{ client.code }}\Bank_Statements\</code> (one sub-folder per bank ledger if the client has several banks).</p>
 </div>
+
+{% if waiting %}<div class="card"><h2>Files waiting</h2><table>
+<tr><th>File</th><th>Problem</th><th></th></tr>
+{% for d in waiting %}<tr><td>{{ d.original_name }}</td>
+<td>{% if d.status == 'needs_password' %}Password-protected PDF{% else %}{{ d.error }}{% endif %}</td>
+<td>{% if d.status == 'needs_password' %}<form method="post" action="/client/{{ client.id }}/documents/{{ d.id }}/password" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="password" name="password" placeholder="PDF password" required>
+<label><input type="checkbox" name="remember" value="1"> remember for this client (stored encrypted)</label><button>Open</button></form>
+{% elif d.original_name.lower().endswith(('.xlsx','.xls','.xlsm','.csv')) %}<a href="/client/{{ client.id }}/documents/{{ d.id }}/map">Map columns</a>{% endif %}</td></tr>{% endfor %}
+</table></div>{% endif %}
+
+{% if statements %}<div class="card"><h2>Statements</h2><table>
+<tr><th>File</th><th>Bank</th><th>Period</th><th class="num">Opening</th><th class="num">Closing</th><th>Read by</th><th>Balance check</th></tr>
+{% for s in statements %}<tr class="{{ 'attn' if s.gate == 'halted' }}"><td><a href="/client/{{ client.id }}/statements/{{ s.id }}">{{ s.original_name }}</a></td>
+<td>{{ s.bank_ledger }}</td><td class="small">{{ s.period_from }} to {{ s.period_to }}</td>
+<td class="num">{{ '{:,.2f}'.format(s.opening_balance) if s.opening_balance is not none }}</td>
+<td class="num">{{ '{:,.2f}'.format(s.closing_balance) if s.closing_balance is not none }}</td>
+<td class="small">{{ s.parser }}</td>
+<td>{% if s.gate == 'halted' %}<b class="err">ON HOLD</b> <a href="/client/{{ client.id }}/statements/{{ s.id }}">fix</a>{% else %}{{ s.balance_check }}{% endif %}</td></tr>{% endfor %}
+</table></div>{% endif %}
+
+{% if me.can('admin') %}<div class="card"><h2>Client settings</h2>
+<form method="post" action="/client/{{ client.id }}/settings" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div><label>Client's Dropbox folder on this PC (read only: files are copied in, never changed)</label>
+<input name="source_folder" value="{{ client.source_folder or '' }}" size="60" placeholder="C:\Users\...\Dropbox\Clients\{{ client.name }}"></div>
+<button class="secondary">Save</button></form></div>{% endif %}
 
 <datalist id="ledgers">{% for l in ledgers %}<option value="{{ l.name }}">{{ l.parent }}</option>{% endfor %}<option value="{{ suspense_ledger }}"></datalist>
 

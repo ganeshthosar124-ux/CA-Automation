@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>{{ client.name }}: {{ st.original_name }}</h1>
+<div class="card">
+<p>Bank ledger <b>{{ st.bank_ledger }}</b> &middot; {{ st.period_from }} to {{ st.period_to }} &middot; read by {{ st.parser }}</p>
+<p>Opening {{ '{:,.2f}'.format(st.opening_balance) if st.opening_balance is not none }} &middot;
+Credits {{ '{:,.2f}'.format(st.total_credits or 0) }} &middot; Debits {{ '{:,.2f}'.format(st.total_debits or 0) }} &middot;
+Closing {{ '{:,.2f}'.format(st.closing_balance) if st.closing_balance is not none }}</p>
+<p>Balance check: {% if st.gate == 'halted' %}<b class="err">ON HOLD. These lines are not sent to the AI or Tally until the check passes.</b>{% else %}{{ st.balance_check }}{% endif %}</p>
+</div>
+{% if issues %}<div class="card"><h2>Problems found</h2><table><tr><th>Page</th><th>Row</th><th>Problem</th></tr>
+{% for i in issues %}<tr><td>{{ i.source_page or '' }}</td><td>{{ i.source_row or '' }}</td><td>{{ i.problem }}</td></tr>{% endfor %}</table>
+{% if st.gate == 'halted' %}<p class="row"><form method="post" action="/client/{{ client.id }}/statements/{{ st.id }}/recheck"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Check again</button></form>
+{% if me.can('approve') %}<form method="post" action="/client/{{ client.id }}/statements/{{ st.id }}/accept" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
+<input name="reason" size="50" placeholder="Reason for accepting without a full balance check" required><button class="secondary">Accept anyway</button></form>{% endif %}</p>{% endif %}
+</div>{% endif %}
+<div class="card"><h2>Lines</h2>
+<table><tr><th>Page</th><th>Row</th><th>Date</th><th>Narration</th><th class="num">Debit</th><th class="num">Credit</th><th class="num">Balance</th><th>Status</th><th></th></tr>
+{% for r in rows %}<tr class="{{ 'attn' if (r.source_page, r.source_row) in bad }}">
+<td>{{ r.source_page or '' }}</td><td>{{ r.source_row or '' }}</td><td>{{ r.txn_date }}</td><td>{{ r.narration }}</td>
+<td class="num">{{ '%.2f'|format(r.debit) if r.debit }}</td><td class="num">{{ '%.2f'|format(r.credit) if r.credit }}</td>
+<td class="num">{{ '%.2f'|format(r.balance) if r.balance is not none }}</td><td class="small">{{ r.status }}</td>
+<td>{% if r.status == 'halted' and me.can('prepare') %}<form method="post" action="/client/{{ client.id }}/statements/{{ st.id }}/fix" class="row small"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="txn_id" value="{{ r.id }}">
+<input name="debit" value="{{ r.debit }}" size="8"><input name="credit" value="{{ r.credit }}" size="8"><input name="balance" value="{{ r.balance if r.balance is not none else '' }}" size="10" required>
+<input name="reason" placeholder="why (e.g. checked PDF page)" size="18" required><button class="secondary">Fix</button></form>{% endif %}</td></tr>{% endfor %}
+</table></div>
+<p><a href="/client/{{ client.id }}">Back to client</a></p>
+{% endblock %}

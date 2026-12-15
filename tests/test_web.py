@@ -87,33 +87,21 @@ def test_outside_network_blocked():
     assert outsider.get("/login").status_code == 403
 
 
-def test_inbox_api(web, tmp_path):
-    from caoffice.core.config import settings
-    from caoffice.ui.web import api_key
-    from tests.test_books import hdfc_like_excel
-
+def test_halted_statement_screens(web):
+    r = login(web, "ganesh", "Partner2026!x")
+    token = csrf_of(r.text)
     with db.session() as conn:
-        cid = conn.execute("SELECT id FROM clients WHERE name = 'Demo Traders'").fetchone()[0]
-        conn.executemany("INSERT OR IGNORE INTO ledgers (client_id, name, parent) VALUES (?, ?, ?)",
-                         [(cid, "HDFC Bank", "Bank Accounts"), (cid, "Rent", "Indirect Expenses")])
-    folder = settings.inbox_dir / "Demo Traders"
-    folder.mkdir(parents=True, exist_ok=True)
-    f = hdfc_like_excel(folder / "hdfc sept.xlsx")
-
-    assert web.post("/api/inbox", json={"path": str(f)}).status_code == 401
-    outsider = TestClient(app, client=("192.168.1.50", 5000))
-    assert outsider.post("/api/inbox", json={"path": str(f)}, headers={"X-API-Key": api_key()}).status_code == 403
-    assert web.post("/api/inbox", json={"path": "/etc/passwd"}, headers={"X-API-Key": api_key()}).status_code == 400
-
-    r = web.post("/api/inbox", json={"path": str(f)}, headers={"X-API-Key": api_key()}).json()
-    assert r["ok"] and r["lines"] == 5 and r["suspense"] == 5     # no AI, no history: all to Suspense
-    assert not f.exists()                                         # plain copy removed
-
-    stray = settings.inbox_dir / "Unknown Client" / "x.pdf"
-    stray.parent.mkdir(parents=True, exist_ok=True)
-    stray.write_bytes(b"%PDF")
-    r = web.post("/api/inbox", json={"path": str(stray)}, headers={"X-API-Key": api_key()}).json()
-    assert not r["ok"] and (settings.inbox_dir / "_needs_staff" / "Unknown Client" / "x.pdf").exists()
-
-    s = web.get("/api/summary", headers={"X-API-Key": api_key()}).json()
-    assert s["clients"][0]["to_review"] == 5
+        conn.execute("INSERT OR IGNORE INTO ledgers (client_id, name, parent) VALUES (1, 'HDFC Bank', 'Bank Accounts')")
+    bad = b"Date,Narration,Debit,Credit,Balance\n01/09/2026,A,100,,900\n02/09/2026,B,,50,951\n"
+    r = web.post("/client/1/statement", data={"bank_ledger": "HDFC Bank", "csrf": token},
+                 files={"file": ("hdfc.csv", bad, "text/csv")}, follow_redirects=True)
+    assert "FAILED" in r.text and "ON HOLD" in r.text
+    with db.session() as conn:
+        sid = conn.execute("SELECT id FROM statements WHERE gate = 'halted' ORDER BY id DESC").fetchone()[0]
+        tid = conn.execute("SELECT id FROM transactions WHERE statement_id = ? ORDER BY id DESC", (sid,)).fetchone()[0]
+    r = web.get(f"/client/1/statements/{sid}")
+    assert "Balance should be 950.00" in r.text
+    web.post(f"/client/1/statements/{sid}/fix", data={"txn_id": tid, "debit": 0, "credit": 50, "balance": 950,
+                                                      "reason": "checked PDF", "csrf": token})
+    r = web.post(f"/client/1/statements/{sid}/recheck", data={"csrf": token}, follow_redirects=True)
+    assert "Balance check passed" in r.text

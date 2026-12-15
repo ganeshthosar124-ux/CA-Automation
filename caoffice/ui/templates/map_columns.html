@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>{{ client.name }}: map the columns of {{ doc.original_name }}</h1>
+<div class="card"><p class="muted">Pick which column holds what. The map is saved for this bank account, so next month's statement reads by itself.</p>
+<form method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><div class="row">
+<div><label>Header row number</label><input name="header_row" type="number" min="0" value="0" style="width:70px"></div>
+{% for key, label in [('date','Date'),('narration','Narration'),('debit','Withdrawal / Debit'),('credit','Deposit / Credit'),('amount','Single amount column'),('drcr','Dr/Cr column'),('balance','Balance'),('reference','Cheque / Ref no.'),('value_date','Value date')] %}
+<div><label>{{ label }}</label><select name="{{ key }}"><option value="">-</option>{% for c in range(width) %}<option value="{{ c }}">column {{ c }}</option>{% endfor %}</select></div>{% endfor %}
+<button>Save map and read</button></div></form></div>
+<div class="card" style="overflow:auto"><table><tr><th>row</th>{% for c in range(width) %}<th>column {{ c }}</th>{% endfor %}</tr>
+{% for r in rows %}<tr><td>{{ loop.index0 }}</td>{% for v in r %}<td class="small">{{ v }}</td>{% endfor %}</tr>{% endfor %}</table></div>
+{% endblock %}

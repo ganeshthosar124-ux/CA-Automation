@@ -35,12 +35,26 @@ its logins are carried over.
 The idempotency key is SHA-256 of client + bank account + date + amount + ref, plus the running balance.
 This keeps two same-day lines with the same amount and no reference apart.
 
+## Milestone 3: stages 1-2 (done)
+
+* `core/inbox.py`: a live Watchdog watcher on `Vault_Inbox/<Client_Code>/Bank_Statements/[<bank ledger>/]`.
+  It waits for the copy to finish, refuses duplicates by SHA-256, encrypts the file into the vault, deletes
+  the plain copy, and moves problem files to `_needs_staff` with the reason. It also scans for files
+  dropped while the tool was off. Dropbox folders are scanned read-only every 10 minutes by APScheduler.
+* Password-protected PDFs: kept with status `needs_password`, and staff type the password on screen.
+  The password can be remembered (encrypted). Plain passwords are never stored.
+* `parsers/banks.py`: a registry of 9 banks (detected by IFSC prefix, name, file name or ledger name),
+  plus a generic reader and a column-mapping screen saved per bank account.
+* Readers: text PDF (exact, checks the bank's printed summary), pdfplumber tables (page and row of each
+  line), Excel/CSV (multi-line and merged-cell narrations joined, repeated headers after page breaks
+  skipped), and the local AI vision model for scans (rendered with PyMuPDF).
+* `parsers/verify.py`: the zero-tolerance gate in whole paise. On failure the statement is HALTED, with
+  exact page/row issues, and staff fix lines with a reason (logged old/new). *Check again* releases it;
+  partner/manager override needs a written reason.
+* n8n removed. The tool now runs its own watcher and scheduler.
+
 ## Gaps against the spec, closed one milestone at a time
 
-3. **Stages 1-2:** a Watchdog folder watcher on `Vault_Inbox/<Client_Code>/Bank_Statements/`, a prompt
-   for PDF passwords, a parser registry for 9 banks plus a column-mapping screen, `value_date` and
-   source page/row on every line, and a HALT when the balances don't tie to the paisa (today the
-   tool only flags it).
 4. **Stages 3-4:** a confidence gate of 0.85 (today 0.75), an ambiguous-narration rule, the full AI
    JSON (with a draft client question), the 9 red flags, grouped client questions, a locked Excel
    sheet, and a "Remember this rule" tick box.

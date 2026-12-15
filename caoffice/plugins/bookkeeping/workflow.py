@@ -110,10 +110,24 @@ def learn_history(conn: sqlite3.Connection, tally: TallyClient, client_id: int, 
 
 
 # ---------------------------------------------------------------- statements
+class DocumentFailed(Exception):
+    """The file is kept in the vault (status 'failed') so staff can map its columns or retry."""
+    def __init__(self, document_id: int, message: str):
+        super().__init__(message)
+        self.document_id = document_id
+
+
+class NeedsPassword(Exception):
+    def __init__(self, document_id: int):
+        super().__init__("This PDF is password-protected. Enter the password on the client page.")
+        self.document_id = document_id
+
+
 def import_statement(conn: sqlite3.Connection, vault: Vault, llm: Optional[LLM], client_id: int,
                      bank_ledger: str, filename: str, data_bytes: bytes,
                      actor: str = "staff", source: str = "upload") -> tuple[int, statements.StatementData]:
-    """Encrypt and keep the original, read every line, check balances, skip lines already imported."""
+    """Stage 1: encrypt and keep the original (duplicates refused by SHA-256).
+    Stage 2: read every line and run the zero-tolerance balance gate."""
     client = get_client(conn, client_id)
     stored, digest = vault.store(data_bytes, filename)
     dup = conn.execute("SELECT id FROM documents WHERE client_id = ? AND sha256 = ?", (client_id, digest)).fetchone()
@@ -126,40 +140,163 @@ def import_statement(conn: sqlite3.Connection, vault: Vault, llm: Optional[LLM],
         "ingested_at) VALUES (?, 'bank_statement', ?, ?, ?, ?, ?, ?, ?)",
         (client_id, filename, stored, digest, len(data_bytes), source, actor, now)).lastrowid
     log(conn, actor, "FILE_UPLOAD", entity_type="document", entity_id=document_id,
-        new={"client_id": client_id, "file": filename, "sha256": digest, "source": source})
+        new={"client_id": client_id, "file": filename, "sha256": digest, "source": source, "bank": bank_ledger})
+    conn.execute("UPDATE documents SET bank_ledger = ? WHERE id = ?", (bank_ledger, document_id))
+    return parse_document(conn, vault, llm, document_id, actor=actor)
 
-    data = statements.read_statement_bytes(data_bytes, filename, llm, pdf_passwords(vault, client))
+
+def parse_document(conn: sqlite3.Connection, vault: Vault, llm: Optional[LLM], document_id: int,
+                   extra_password: str = "", actor: str = "staff",
+                   remember_password: bool = False) -> tuple[int, statements.StatementData]:
+    doc = conn.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
+    client = get_client(conn, doc["client_id"])
+    bank_ledger = doc["bank_ledger"] or ""
+    account_id = bank_account_for(conn, client["id"], bank_ledger)
+    cmap_row = conn.execute("SELECT column_map FROM bank_accounts WHERE id = ?", (account_id,)).fetchone()
+    passwords = pdf_passwords(vault, client) + ([extra_password] if extra_password else [])
+    try:
+        data = statements.read_statement_bytes(vault.read(doc["stored_name"]), doc["original_name"], llm, passwords,
+                                               bank_ledger, json.loads(cmap_row[0]) if cmap_row[0] else None)
+    except statements.StatementLocked:
+        conn.execute("UPDATE documents SET status = 'needs_password' WHERE id = ?", (document_id,))
+        log(conn, actor, "FILE_LOCKED", entity_type="document", entity_id=document_id)
+        raise NeedsPassword(document_id)
+    except Exception as exc:
+        conn.execute("UPDATE documents SET status = 'failed', error = ? WHERE id = ?", (str(exc)[:500], document_id))
+        log(conn, actor, "FILE_UNREADABLE", entity_type="document", entity_id=document_id, detail=str(exc)[:300])
+        raise DocumentFailed(document_id, str(exc)) from exc
+    if extra_password and remember_password:
+        pwds = pdf_passwords(vault, client)
+        if extra_password not in pwds:
+            conn.execute("UPDATE clients SET pdf_passwords = ? WHERE id = ?",
+                         (vault.seal(json.dumps(pwds + [extra_password])), client["id"]))
+            log(conn, actor, "PDF_PASSWORD_SAVED", entity_type="client", entity_id=client["id"])
+    return _save_statement(conn, client, document_id, account_id, bank_ledger, data, actor)
+
+
+def _save_statement(conn, client, document_id: int, account_id: int, bank_ledger: str,
+                    data: statements.StatementData, actor: str) -> tuple[int, statements.StatementData]:
+    client_id = client["id"]
     start, end = data.period
-    account_id = bank_account_for(conn, client_id, bank_ledger)
-    cur = conn.execute(
-        """INSERT INTO statements (client_id, document_id, bank_account_id, bank_ledger, period_from, period_to,
-               opening_balance, closing_balance, total_debits, total_credits, balance_check, uploaded_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (client_id, document_id, account_id, bank_ledger, start and start.isoformat(), end and end.isoformat(),
-         data.opening_balance, data.closing_balance,
+    now = datetime.now().isoformat(timespec="seconds")
+    gate = "passed" if data.passed else "halted"
+    statement_id = conn.execute(
+        """INSERT INTO statements (client_id, document_id, bank_account_id, bank_ledger, parser, period_from, period_to,
+               opening_balance, closing_balance, printed_opening, printed_closing, total_debits, total_credits,
+               balance_check, gate, uploaded_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (client_id, document_id, account_id, bank_ledger, data.parser, start and start.isoformat(),
+         end and end.isoformat(), data.opening_balance, data.closing_balance, data.printed_opening, data.printed_closing,
          round(sum(t.debit for t in data.txns), 2), round(sum(t.credit for t in data.txns), 2),
-         data.balance_check + ("; " + "; ".join(data.problems) if data.problems else ""), now),
-    )
-    statement_id = cur.lastrowid
-    conn.execute("UPDATE documents SET status = 'parsed' WHERE id = ?", (document_id,))
+         data.balance_check, gate, now)).lastrowid
+    conn.execute("UPDATE documents SET status = ? WHERE id = ?", ("parsed" if gate == "passed" else "halted", document_id))
     added = 0
+    ids: list[Optional[int]] = []
     for t in data.txns:
         d = t.txn_date.isoformat()
         key = idem_key(client_id, account_id, d, t.debit, t.credit, t.reference, t.balance)
-        added += conn.execute(
-            """INSERT OR IGNORE INTO transactions (statement_id, client_id, fy_id, bank_account_id, txn_date, narration,
-                   reference, debit, credit, balance, idem_key, prepared_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (statement_id, client_id, financial_year_for(conn, client_id, t.txn_date), account_id, d, t.narration,
-             t.reference, t.debit, t.credit, t.balance, key, actor),
-        ).rowcount
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO transactions (statement_id, client_id, fy_id, bank_account_id, txn_date, value_date,
+                   narration, reference, debit, credit, balance, source_page, source_row, idem_key, status, prepared_by)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (statement_id, client_id, financial_year_for(conn, client_id, t.txn_date), account_id, d,
+             t.value_date and t.value_date.isoformat(), t.narration, t.reference, t.debit, t.credit, t.balance,
+             t.source_page, t.source_row, key, "needs_review" if gate == "passed" else "halted", actor))
+        added += cur.rowcount
+        ids.append(cur.lastrowid if cur.rowcount else None)
+    for issue in data.issues:
+        conn.execute("INSERT INTO statement_issues (statement_id, source_page, source_row, problem) VALUES (?, ?, ?, ?)",
+                     (statement_id, issue.source_page, issue.source_row, issue.problem))
     log(conn, actor, "STATEMENT_READ", entity_type="statement", entity_id=statement_id, detail=
-        {"client_id": client_id, "file": filename, "document_id": document_id, "rows": len(data.txns), "new": added, "check": data.balance_check})
+        {"client_id": client_id, "document_id": document_id, "parser": data.parser, "rows": len(data.txns),
+         "new": added, "gate": gate, "issues": len(data.issues)})
     return statement_id, data
+
+
+def statement_rows(conn: sqlite3.Connection, statement_id: int) -> list[statements.Txn]:
+    out = []
+    for r in conn.execute("SELECT * FROM transactions WHERE statement_id = ? ORDER BY id", (statement_id,)):
+        out.append(statements.Txn(date.fromisoformat(r["txn_date"]), r["narration"], r["debit"], r["credit"],
+                                  r["balance"], r["reference"] or "", None, r["source_page"], r["source_row"]))
+    return out
+
+
+def fix_row(conn: sqlite3.Connection, txn_id: int, debit: float, credit: float, balance: float,
+            actor: str, reason: str) -> None:
+    """Staff correct a misread line of a HALTED statement (from the paper/PDF), with a reason."""
+    if not reason.strip():
+        raise ValueError("Give a reason for the correction.")
+    r = conn.execute("SELECT * FROM transactions WHERE id = ?", (txn_id,)).fetchone()
+    if r is None or r["status"] != "halted":
+        raise ValueError("Only lines of a halted statement can be corrected here.")
+    old = {"debit": r["debit"], "credit": r["credit"], "balance": r["balance"]}
+    key = idem_key(r["client_id"], r["bank_account_id"], r["txn_date"], debit, credit, r["reference"], balance)
+    conn.execute("UPDATE transactions SET debit = ?, credit = ?, balance = ?, idem_key = ? WHERE id = ?",
+                 (round(debit, 2), round(credit, 2), round(balance, 2), key, txn_id))
+    log(conn, actor, "ROW_FIX", entity_type="transaction", entity_id=txn_id, old=old,
+        new={"debit": debit, "credit": credit, "balance": balance}, reason=reason)
+
+
+def recheck_statement(conn: sqlite3.Connection, statement_id: int, actor: str) -> list:
+    """Run the balance gate again on the (corrected) lines. Releases the statement if it now passes."""
+    from caoffice.parsers.verify import verify
+
+    from caoffice.parsers.verify import paise
+
+    st = conn.execute("SELECT * FROM statements WHERE id = ?", (statement_id,)).fetchone()
+    rows = statement_rows(conn, statement_id)
+    opening, closing = st["printed_opening"], st["printed_closing"]
+    if rows and all(r.balance is not None for r in rows):
+        if opening is None:
+            opening = (paise(rows[0].balance) + paise(rows[0].debit) - paise(rows[0].credit)) / 100
+        if closing is None:
+            closing = rows[-1].balance
+    conn.execute("UPDATE statements SET opening_balance = ?, closing_balance = ?, total_debits = ?, total_credits = ? "
+                 "WHERE id = ?", (opening, closing, round(sum(r.debit for r in rows), 2),
+                                  round(sum(r.credit for r in rows), 2), statement_id))
+    issues = verify(rows, opening, closing)
+    conn.execute("UPDATE statement_issues SET resolved_by = ?, resolved_at = ? WHERE statement_id = ? AND resolved_at IS NULL",
+                 (actor, datetime.now().isoformat(timespec="seconds"), statement_id))
+    for i in issues:
+        conn.execute("INSERT INTO statement_issues (statement_id, source_page, source_row, problem) VALUES (?, ?, ?, ?)",
+                     (statement_id, i.source_page, i.source_row, i.problem))
+    if not issues:
+        _release(conn, statement_id, "ok (after correction)")
+    log(conn, actor, "STATEMENT_RECHECK", entity_type="statement", entity_id=statement_id,
+        new={"issues": len(issues)})
+    return issues
+
+
+def accept_statement(conn: sqlite3.Connection, statement_id: int, user, reason: str) -> None:
+    """Partner/manager override, e.g. a statement with no running balance column. Reason is mandatory."""
+    actor = _require(user, "approve")
+    if len(reason.strip()) < 10:
+        raise ValueError("Write a proper reason (at least 10 characters).")
+    _release(conn, statement_id, "accepted by " + actor)
+    log(conn, actor, "STATEMENT_ACCEPT", entity_type="statement", entity_id=statement_id, reason=reason)
+
+
+def _release(conn, statement_id: int, check: str) -> None:
+    conn.execute("UPDATE statements SET gate = 'passed', balance_check = ? WHERE id = ?", (check, statement_id))
+    conn.execute("UPDATE transactions SET status = 'needs_review' WHERE statement_id = ? AND status = 'halted'",
+                 (statement_id,))
+    conn.execute("UPDATE documents SET status = 'parsed' WHERE id = (SELECT document_id FROM statements WHERE id = ?)",
+                 (statement_id,))
+
+
+def save_column_map(conn: sqlite3.Connection, client_id: int, bank_ledger: str, cmap: dict, actor: str) -> None:
+    statements.ColumnMap(**cmap)          # validates
+    account_id = bank_account_for(conn, client_id, bank_ledger)
+    old = conn.execute("SELECT column_map FROM bank_accounts WHERE id = ?", (account_id,)).fetchone()[0]
+    conn.execute("UPDATE bank_accounts SET column_map = ? WHERE id = ?", (json.dumps(cmap), account_id))
+    log(conn, actor, "COLUMN_MAP_SAVE", entity_type="bank_account", entity_id=account_id, old=old, new=cmap)
 
 
 def classify_statement(conn: sqlite3.Connection, llm: Optional[LLM], statement_id: int,
                        actor: str = "agent") -> dict[str, int]:
     st = conn.execute("SELECT * FROM statements WHERE id = ?", (statement_id,)).fetchone()
+    if st["gate"] != "passed":
+        return {"rule": 0, "ai": 0, "suspense": 0}      # halted lines never reach the AI
     ledgers = cached_ledgers(conn, st["client_id"])
     if not ledgers:
         raise RuntimeError("No ledgers for this client yet. Sync ledgers from Tally first.")

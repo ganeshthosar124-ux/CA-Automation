@@ -23,10 +23,11 @@ HEADER = re.compile(r"^Date\s+(Narration|Description|Particulars)", re.I)
 SUMMARY = re.compile(rf"({AMT})\s+(\d+)\s+(\d+)\s+({AMT})\s+({AMT})\s+({AMT})")
 
 
-def _blocks(pages: list[str]) -> tuple[list[str], Optional[tuple]]:
+def _blocks(pages: list[str]) -> tuple[list[str], Optional[tuple], list[int]]:
     blocks: list[str] = []
+    block_pages: list[int] = []
     summary = None
-    for text in pages:
+    for page_no, text in enumerate(pages, start=1):
         in_table = True
         lines = text.splitlines()
         for i, line in enumerate(lines):
@@ -47,9 +48,10 @@ def _blocks(pages: list[str]) -> tuple[list[str], Optional[tuple]]:
                 continue
             if DATE_START.match(line):
                 blocks.append(line)
+                block_pages.append(page_no)
             elif blocks:
                 blocks[-1] += "\n" + line
-    return blocks, summary
+    return blocks, summary, block_pages
 
 
 def parse_text_pdf(pdf_bytes: bytes) -> Optional[StatementData]:
@@ -57,9 +59,10 @@ def parse_text_pdf(pdf_bytes: bytes) -> Optional[StatementData]:
     pages = [p.extract_text() or "" for p in reader.pages]
     if sum(len(p) for p in pages) < 200:
         return None  # scanned; needs the AI reader
-    blocks, summary = _blocks(pages)
+    blocks, summary, block_pages = _blocks(pages)
     rows = []
-    for block in blocks:
+    row_on_page: dict[int, int] = {}
+    for block, page_no in zip(blocks, block_pages):
         first = DATE_START.match(block.split("\n", 1)[0])
         d = parse_date(first.group(1))
         lines = block.split("\n")
@@ -88,7 +91,9 @@ def parse_text_pdf(pdf_bytes: bytes) -> Optional[StatementData]:
         bal = parse_amount(balance)
         if flag and flag.lower() == "dr":
             bal = -abs(bal)
-        rows.append((d, narration, parse_amount(amount), bal, (ref or "").strip()))
+        row_on_page[page_no] = row_on_page.get(page_no, 0) + 1
+        rows.append((d, narration, parse_amount(amount), bal, (ref or "").strip(), parse_date(_vd) if len(groups) == 5 else None,
+                     page_no, row_on_page[page_no]))
 
     if len(rows) < 2:
         return None
@@ -96,23 +101,29 @@ def parse_text_pdf(pdf_bytes: bytes) -> Optional[StatementData]:
     txns: list[Txn] = []
     opening = parse_amount(summary[0]) if summary else None
     prev = opening
-    for i, (d, narration, amount, bal, ref) in enumerate(rows):
+    for i, (d, narration, amount, bal, ref, vd, page_no, row_no) in enumerate(rows):
         if prev is None:  # no opening balance printed: first row's direction cannot be proven
             prev = bal + amount
         if abs(prev - amount - bal) < 0.01:
-            txns.append(Txn(d, narration, amount, 0.0, bal, ref))
+            txns.append(Txn(d, narration, amount, 0.0, bal, ref, vd, page_no, row_no))
         else:
-            txns.append(Txn(d, narration, 0.0, amount, bal, ref))
+            txns.append(Txn(d, narration, 0.0, amount, bal, ref, vd, page_no, row_no))
         prev = bal
-    data = check_balances(StatementData(txns=txns))
+    data = StatementData(txns=txns, parser="text-pdf")
+    if summary:
+        data.printed_opening, data.printed_closing = parse_amount(summary[0]), parse_amount(summary[5])
+    data = check_balances(data)
     if summary:
         _open, dr_n, cr_n, debits, credits, closing = summary
         got = (sum(1 for t in txns if t.debit), sum(1 for t in txns if t.credit),
                round(sum(t.debit for t in txns), 2), round(sum(t.credit for t in txns), 2))
         want = (int(dr_n), int(cr_n), parse_amount(debits), parse_amount(credits))
         if got != want:
+            from .verify import Issue
+            data.issues.append(Issue(-1, None, None, f"Bank summary says {want} (debit count, credit count, debits, "
+                                                       f"credits) but {got} was read."))
             data.problems.append(f"Bank summary says {want}, read {got}")
-            data.balance_check = "totals do not match bank summary"
+            data.balance_check = f"HALTED: totals do not match the bank's summary"
         elif data.balance_check == "ok":
             data.balance_check = "ok (matches bank's statement summary)"
     return data

@@ -64,13 +64,12 @@ class LocalLLM:
         pages = [(p.extract_text() or "") for p in reader.pages]
         if sum(len(t.strip()) for t in pages) >= 80 * len(pages):
             return "\n\n".join(f"--- Page {i + 1} ---\n{t}" for i, t in enumerate(pages)), []
-        import pypdfium2 as pdfium   # scanned statement: render pages for the vision model
+        import pymupdf   # scanned statement: render pages for the vision model
 
         images = []
-        for page in pdfium.PdfDocument(pdf_bytes):
-            buf = io.BytesIO()
-            page.render(scale=2).to_pil().save(buf, format="PNG")
-            images.append(base64.standard_b64encode(buf.getvalue()).decode("ascii"))
+        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+            for page in doc:
+                images.append(base64.standard_b64encode(page.get_pixmap(dpi=150).tobytes("png")).decode("ascii"))
         return "", images
 
     def extract(self, schema: type[T], system: str, content: list[dict[str, Any]],
