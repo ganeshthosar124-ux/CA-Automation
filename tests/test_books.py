@@ -96,18 +96,21 @@ class FakeLLM:
         if schema is AIChoices:
             choices = []
             for line_id, narration in re.findall(r"^(\d+): .*?\| (.*)$", text, re.M):
+                def ch(ledger, conf, why, ask=False, q=""):
+                    return AIChoice(line_id=int(line_id), voucher_type="Payment", suggested_ledger=ledger,
+                                    confidence_score=conf, reasoning=why, needs_client_query=ask, draft_client_question=q)
                 if "CHRG" in narration or "CHARGES" in narration:
-                    choices.append(AIChoice(line_id=int(line_id), ledger="Bank Charges", confidence=0.95, reason="bank charge"))
+                    choices.append(ch("Bank Charges", 0.95, "bank charge"))
                 elif "MEHTA" in narration:
-                    choices.append(AIChoice(line_id=int(line_id), ledger="Mehta Enterprises", confidence=0.92, reason="customer named"))
+                    choices.append(ch("Mehta Enterprises", 0.92, "customer named"))
                 else:
-                    choices.append(AIChoice(line_id=int(line_id), ledger="SUSPENSE", confidence=0.2, reason="unclear"))
+                    choices.append(ch("Suspense A/c", 0.2, "unclear", True, "What was this payment for?"))
             return AIChoices(choices=choices)
         if schema is Resolutions:
-            refs = [int(x) for x in re.findall(r"^Ref (\d+):", text, re.M)]
+            refs = [int(x) for x in re.findall(r"^Q(\d+):", text, re.M)]
             items = []
             for ref in refs:
-                if f"Ref {ref}:" in text and "stationery" in text.lower() and ref == refs[0]:
+                if "stationery" in text.lower() and ref == refs[0]:
                     items.append(Resolution(ref=ref, client_said="printing and stationery", ledger=None,
                                             new_ledger_name="Printing & Stationery", new_ledger_group="Indirect Expenses",
                                             confidence=0.9))
@@ -231,17 +234,22 @@ def test_full_bookkeeping_cycle(tmp_path, tally_url, vault):
     assert "<SVCURRENTCOMPANY>Demo Pvt Ltd</SVCURRENTCOMPANY>" in posted
 
     sheet, message, n = workflow.suspense_pack(conn, cid)
-    assert n == 2 and "Ref" in message
-    ws = load_workbook(io.BytesIO(sheet)).active
-    assert ws.cell(3, 6).value.startswith("What was this for")
-    refs = [ws.cell(r, 1).value for r in range(4, ws.max_row + 1)]
-    ws.cell(4, 6).value = "bought stationery"
-    ws.cell(5, 6).value = "office rent September"
+    assert n == 2 and "Q" in message
+    wb = load_workbook(io.BytesIO(sheet))
+    ws = wb["Please answer"]
+    assert ws.protection.sheet                                      # client can only type answers
+    assert not ws.cell(4, 8).protection.locked and ws.cell(4, 1).protection.locked
+    qnos = [ws.cell(r, 1).value for r in range(4, ws.max_row + 1) if isinstance(ws.cell(r, 1).value, int)]
+    assert len(qnos) == 2
+    ws.cell(4, 8).value = "bought stationery"
+    ws.cell(5, 8).value = "office rent September"
     buf = io.BytesIO()
-    ws.parent.save(buf)
+    wb.save(buf)
 
     res = workflow.record_answers(conn, llm, cid, buf.getvalue())
     assert len(res.items) == 2
+    refs = [r["id"] for r in conn.execute("SELECT id FROM transactions WHERE status = 'answered' ORDER BY id")]
+    assert len(refs) == 2
     with pytest.raises(ValueError):
         workflow.set_resolved_ledger(conn, refs[1], "No Such Ledger")
     result = workflow.clear_suspense(conn, tally, cid, refs, PARTNER)

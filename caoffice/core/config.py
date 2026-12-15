@@ -65,7 +65,7 @@ class Settings:
 
     # ---- bookkeeping rules
     suspense_ledger: str = field(default_factory=lambda: _env("SUSPENSE_LEDGER", "Suspense Account"))
-    min_confidence: float = field(default_factory=lambda: float(_env("MIN_CONFIDENCE", "0.75")))
+    min_confidence: float = field(default_factory=lambda: float(_env("MIN_CONFIDENCE", "0.85")))
     review_above_amount: float = field(default_factory=lambda: float(_env("REVIEW_ABOVE_AMOUNT", "100000")))
 
     @property

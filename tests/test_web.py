@@ -105,3 +105,22 @@ def test_halted_statement_screens(web):
                                                       "reason": "checked PDF", "csrf": token})
     r = web.post(f"/client/1/statements/{sid}/recheck", data={"csrf": token}, follow_redirects=True)
     assert "Balance check passed" in r.text
+
+
+def test_red_flags_tab_and_close(web):
+    r = login(web, "ganesh", "Partner2026!x")
+    token = csrf_of(r.text)
+    csv = b"Date,Narration,Debit,Credit,Balance\n05/10/2026,CASH WDL,15000,,85000\n"
+    web.post("/client/1/statement", data={"bank_ledger": "HDFC Bank", "csrf": token},
+             files={"file": ("cash.csv", csv, "text/csv")}, follow_redirects=True)
+    r = web.get("/client/1?tab=flags")
+    assert "s.40A(3)" in r.text
+    with db.session() as conn:
+        fid = conn.execute("SELECT id FROM audit_flags WHERE code = 'FLAG_CASH_40A3' AND status = 'open'").fetchone()[0]
+    r = web.post(f"/client/1/flags/{fid}", data={"status": "dismissed", "reason": "", "csrf": token}, follow_redirects=True)
+    assert "reason" in r.text.lower()
+    r = web.post(f"/client/1/flags/{fid}", data={"status": "dismissed", "reason": "paid to 3 staff", "csrf": token},
+                 follow_redirects=True)
+    assert "Red flag closed" in r.text
+    with db.session() as conn:
+        assert conn.execute("SELECT status FROM audit_flags WHERE id = ?", (fid,)).fetchone()[0] == "dismissed"

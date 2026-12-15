@@ -53,11 +53,27 @@ This keeps two same-day lines with the same amount and no reference apart.
   partner/manager override needs a written reason.
 * n8n removed. The tool now runs its own watcher and scheduler.
 
+## Milestone 4: stages 3-4 (done)
+
+* `ai_engine/classify.py`, three tiers. Tier 1: remembered rules by UPI id, account number or party
+  words (exact), then a fuzzy match on the party name (>= 90% similar). Tier 2: the local AI returns
+  the spec JSON (voucher_type, suggested_ledger, confidence_score, reasoning, needs_client_query,
+  draft_client_question). Below 0.85, or if it asks for a query, the line goes to Suspense. The
+  voucher type is always set by code from the ledger's Tally group. Tier 3: bare UPI/IMPS/NEFT
+  transfers, ATM/cash withdrawals, cash deposits and "self" lines never reach the AI. They go
+  straight to Suspense with a question.
+* `audit_rules/engine.py`, deterministic red flags run after every statement: 40A(3) (10k/day, 35k
+  transport), 269SS/269T, 269ST, TDS (194C/J/I/H/A at the Finance Act 2025 limits, yearly or monthly
+  per party), GST RCM, personal spends, duplicates within 7 days, loan EMI split, capex check. Flags
+  never block the books. Staff close each one with a reason, and the reason goes to the activity log.
+  They appear on the client's **Red flags** tab and next to the line under review.
+* `plugins/bookkeeping/suspense.py`: open Suspense lines are grouped by UPI id or party and direction
+  into one question each (Q No). The Excel sheet is protected, and only the two yellow answer
+  columns can be typed in. The reply (sheet or pasted text) is matched by Q No and applies to every
+  line of that question. "Remember this rule" is ticked per line when clearing.
+
 ## Gaps against the spec, closed one milestone at a time
 
-4. **Stages 3-4:** a confidence gate of 0.85 (today 0.75), an ambiguous-narration rule, the full AI
-   JSON (with a draft client question), the 9 red flags, grouped client questions, a locked Excel
-   sheet, and a "Remember this rule" tick box.
 5. **Stage 5:** a pre-flight check of the Tally company and year, ledger creation only with partner
    approval, an idempotency key in each voucher, MASTERID storage, and a bank-balance tie-out with Tally.
 6. **Stage 6:** Argon2id passwords, a 15-minute idle timeout, client-level access, a log that cannot be

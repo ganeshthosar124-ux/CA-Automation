@@ -52,9 +52,12 @@ Also recommended: turn on **BitLocker** on the server PC's drive (Windows Pro, f
 * The tool reads every line and checks it against the bank's running balance. It then proposes
   ledgers from the client's past Tally entries first and the local AI second. Anything unclear
   goes to Suspense; nothing is guessed.
+* **Red flags:** cash over the 40A(3)/269ST limits, possible missed TDS, reverse charge, personal
+  spends, duplicates, EMIs and large asset purchases are listed on the **Red flags** tab. Each one is
+  closed with a reason, which is kept in the activity log.
 * **Partner** reviews the lines (yellow = large amount or low confidence), approves them, and
   posts to Tally or downloads a Tally import file.
-* **Suspense:** download the question sheet, send it on WhatsApp or email, then upload the
+* **Suspense:** repeated payments to the same party become one question. Download the question sheet, send it on WhatsApp or email, then upload the
   filled sheet or paste the reply. The AI matches the answers to ledgers, and the partner ticks
   and clears them in Tally.
 

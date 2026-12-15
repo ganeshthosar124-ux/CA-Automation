@@ -22,7 +22,8 @@ from caoffice.security import auth as security
 from caoffice.ai_engine.ollama import LLM, get_llm
 from caoffice.plugins.bookkeeping import workflow
 from caoffice.ai_engine.classify import BANK_GROUPS
-from caoffice.plugins.bookkeeping.suspense import open_items, question_message
+from caoffice.plugins.bookkeeping import suspense as suspense_mod
+from caoffice.audit_rules import engine as audit_engine
 from caoffice.tally_connector.client import TallyClient, TallyError
 from caoffice.core.config import settings
 from caoffice.core.db import session
@@ -366,10 +367,35 @@ def client_page(request: Request, cid: int, tab: str = "review", ctx: Ctx = Depe
                                "ORDER BY id DESC", (cid,)).fetchall()
         counts = {k: conn.execute(f"SELECT COUNT(*) FROM transactions t WHERE t.client_id = ? AND {w}",
                                   (cid,)).fetchone()[0] for k, w in STATUS_FOR_TAB.items()}
+        flag_rows = conn.execute(
+            "SELECT f.*, t.txn_date, t.narration, t.debit, t.credit, t.ledger FROM audit_flags f "
+            "JOIN transactions t ON t.id = f.transaction_id WHERE t.client_id = ? AND f.status = 'open' "
+            "ORDER BY t.txn_date, f.code", (cid,)).fetchall()
+        counts["flags"] = len(flag_rows)
+        flags_by_txn: dict[int, list[str]] = {}
+        for f in flag_rows:
+            flags_by_txn.setdefault(f["transaction_id"], []).append(audit_engine.FLAG_NAMES.get(f["code"], f["code"]))
     banks = [l for l in ledgers if l.parent.lower() in BANK_GROUPS]
     return page(request, "client.html", ctx, client=client, ledgers=ledgers, banks=banks, rows=rows, tab=tab,
                 counts=counts, statements=stmts, waiting=waiting, needs_person=workflow.needs_person,
-                suspense_ledger=settings.suspense_ledger)
+                suspense_ledger=settings.suspense_ledger, flag_rows=flag_rows, flags_by_txn=flags_by_txn,
+                flag_names=audit_engine.FLAG_NAMES)
+
+
+@app.post("/client/{cid}/flags/{fid}")
+def close_flag(cid: int, fid: int, status: str = Form(...), reason: str = Form(""),
+               ctx: Ctx = Depends(require("prepare"))):
+    check_client(ctx, cid)
+    with session() as conn:
+        row = conn.execute("SELECT t.client_id FROM audit_flags f JOIN transactions t ON t.id = f.transaction_id "
+                           "WHERE f.id = ?", (fid,)).fetchone()
+        if row is None or row["client_id"] != cid:
+            raise HTTPException(404)
+        try:
+            audit_engine.close_flag(conn, fid, status, ctx.user, reason)
+        except (ValueError, PermissionError) as exc:
+            return flash(f"/client/{cid}?tab=flags", str(exc))
+    return flash(f"/client/{cid}?tab=flags", "Red flag closed and noted in the activity log.")
 
 
 @app.post("/client/{cid}/sync")
@@ -521,7 +547,8 @@ def suspense_message(request: Request, cid: int, ctx: Ctx = Depends(require("pre
     check_client(ctx, cid)
     with session() as conn:
         client = workflow.get_client(conn, cid)
-        text = question_message(open_items(conn, cid), client["name"])
+        suspense_mod.build_queries(conn, cid)
+        text = suspense_mod.question_message(suspense_mod.queries_with_items(conn, cid), client["name"])
     return page(request, "message.html", ctx, client=client, text=text)
 
 
@@ -553,6 +580,7 @@ async def clear(request: Request, cid: int, ctx: Ctx = Depends(require("post")))
     check_client(ctx, cid)
     form = await request.form()
     selected = [int(x) for x in form.getlist("sel")]
+    remember = {int(x) for x in form.getlist("remember")}
     with session() as conn:
         for key, value in form.items():
             if key.startswith("resolved_") and value:
@@ -561,7 +589,7 @@ async def clear(request: Request, cid: int, ctx: Ctx = Depends(require("post")))
                 except ValueError as exc:
                     return flash(f"/client/{cid}?tab=suspense", str(exc))
         try:
-            result = workflow.clear_suspense(conn, tally(), cid, selected, ctx.user)
+            result = workflow.clear_suspense(conn, tally(), cid, selected, ctx.user, remember)
         except TallyError as exc:
             return flash(f"/client/{cid}?tab=suspense", str(exc))
     msg = f"{result.created} suspense item(s) cleared by journal in Tally."

@@ -306,16 +306,20 @@ def classify_statement(conn: sqlite3.Connection, llm: Optional[LLM], statement_i
         (statement_id,)).fetchall()
     lines = [{"id": r["id"], "date": r["txn_date"], "narration": r["narration"],
               "debit": r["debit"], "credit": r["credit"]} for r in rows]
-    proposals = classify.propose(conn, llm, st["client_id"], st["bank_ledger"], ledgers, lines)
+    client = get_client(conn, st["client_id"])
+    proposals = classify.propose(conn, llm, st["client_id"], st["bank_ledger"], ledgers, lines, client["entity_type"])
     counts = {"rule": 0, "ai": 0, "suspense": 0}
     for txn_id, p in proposals.items():
         conn.execute(
             """UPDATE transactions SET ledger = ?, voucher_type = ?, confidence = ?, reason = ?,
-                   source = ?, in_suspense = ? WHERE id = ?""",
-            (p.ledger, p.voucher_type, p.confidence, p.reason, p.source, int(p.in_suspense), txn_id),
+                   source = ?, in_suspense = ?, needs_client_query = ?, draft_question = ? WHERE id = ?""",
+            (p.ledger, p.voucher_type, p.confidence, p.reason, p.source, int(p.in_suspense),
+             int(p.needs_client_query), p.draft_question or None, txn_id),
         )
         counts[p.source] += 1
     log(conn, actor, "classify", {"statement_id": statement_id, **counts})
+    from caoffice.audit_rules.engine import run_for_statement
+    run_for_statement(conn, statement_id, actor)
     return counts
 
 
@@ -404,46 +408,67 @@ def post_approved(conn: sqlite3.Connection, tally: TallyClient, client_id: int, 
 
 # ---------------------------------------------------------------- suspense loop
 def suspense_pack(conn: sqlite3.Connection, client_id: int, actor: str = "staff") -> tuple[bytes, str, int]:
-    """Question sheet + message text for the client. Marks the items as asked."""
+    """Group open Suspense lines into questions, then the locked Excel sheet + message for the client."""
     client = get_client(conn, client_id)
-    items = suspense.open_items(conn, client_id)
-    sheet = suspense.question_sheet(items, client["name"])
-    message = suspense.question_message(items, client["name"])
-    conn.executemany("UPDATE transactions SET status = 'query_sent' WHERE id = ?", [(r["id"],) for r in items])
-    log(conn, actor, "suspense_query", {"client_id": client_id, "items": len(items)})
-    return sheet, message, len(items)
+    suspense.build_queries(conn, client_id)
+    queries = suspense.queries_with_items(conn, client_id)
+    if not queries:
+        return b"", "", 0
+    sheet = suspense.question_sheet(queries, client["name"])
+    message = suspense.question_message(queries, client["name"])
+    now = datetime.now().isoformat(timespec="seconds")
+    for g in queries:
+        conn.execute("UPDATE client_queries SET status = 'sent', sent_at = COALESCE(sent_at, ?) WHERE id = ?",
+                     (now, g["q"]["id"]))
+        conn.executemany("UPDATE transactions SET status = 'query_sent' WHERE id = ? AND status = 'posted'",
+                         [(i["id"],) for i in g["items"]])
+    log(conn, actor, "EXPORT", entity_type="client_queries", entity_id=client_id,
+        new={"questions": len(queries), "lines": sum(len(g["items"]) for g in queries)})
+    return sheet, message, len(queries)
 
 
 def record_answers(conn: sqlite3.Connection, llm: LLM, client_id: int,
                    sheet_bytes: bytes | None = None, free_text: str = "",
                    actor: str = "staff") -> suspense.Resolutions:
-    items = suspense.open_items(conn, client_id)
-    if not items:
+    """Read the client's reply; every answer applies to all lines of its question."""
+    client = get_client(conn, client_id)
+    queries = suspense.queries_with_items(conn, client_id, ("sent",))
+    if not queries:
         return suspense.Resolutions(items=[])
     sheet_answers = suspense.read_answer_sheet(sheet_bytes) if sheet_bytes else None
-    res = suspense.resolve_answers(llm, items, cached_ledgers(conn, client_id), sheet_answers, free_text)
-    open_ids = {r["id"] for r in items}
+    res = suspense.resolve_answers(llm, queries, cached_ledgers(conn, client_id), client["entity_type"],
+                                   sheet_answers, free_text)
+    by_id = {g["q"]["id"]: g for g in queries}
+    now = datetime.now().isoformat(timespec="seconds")
     for item in res.items:
-        if item.ref not in open_ids:
+        g = by_id.get(item.ref)
+        if g is None:
             continue
         proposed = item.ledger or (f"NEW: {item.new_ledger_name} [{item.new_ledger_group}]" if item.new_ledger_name else None)
-        conn.execute(
-            "UPDATE transactions SET status = 'answered', client_answer = ?, resolved_ledger = ?, reason = ? WHERE id = ?",
-            (item.client_said, proposed, item.note, item.ref))
-    log(conn, actor, "suspense_answers", {"client_id": client_id, "resolved": len(res.items),
-                                             "unanswered": res.unanswered_refs})
+        conn.execute("UPDATE client_queries SET status = 'answered', answer = ?, answered_at = ? WHERE id = ?",
+                     (item.client_said, now, item.ref))
+        for t in g["items"]:
+            conn.execute(
+                "UPDATE transactions SET status = 'answered', client_answer = ?, resolved_ledger = ?, reason = ? "
+                "WHERE id = ? AND status IN ('posted', 'query_sent')",
+                (item.client_said, proposed, item.note, t["id"]))
+    log(conn, actor, "CLIENT_REPLY", entity_type="client", entity_id=client_id,
+        new={"answered": [i.ref for i in res.items], "unanswered": res.unanswered_refs})
     return res
 
 
 def clear_suspense(conn: sqlite3.Connection, tally: TallyClient, client_id: int, txn_ids: list[int],
-                   user) -> ImportResult:
-    """Post the clearing journals for answered items that a partner approved."""
+                   user, remember_ids: Optional[set[int]] = None) -> ImportResult:
+    """Post the clearing journals for answered items that a partner/manager approved.
+    remember_ids: lines whose counterparty -> ledger should be remembered for future months
+    (None = remember all)."""
     actor = _require(user, "post")
     client = get_client(conn, client_id)
     ledgers = {l.name: l for l in cached_ledgers(conn, client_id)}
     total = ImportResult(0, 0, 0, [])
     for txn_id in txn_ids:
-        r = conn.execute("SELECT * FROM transactions WHERE id = ? AND status = 'answered'", (txn_id,)).fetchone()
+        r = conn.execute("SELECT * FROM transactions WHERE id = ? AND client_id = ? AND status = 'answered'",
+                         (txn_id, client_id)).fetchone()
         if r is None:
             continue
         target = r["resolved_ledger"] or ""
@@ -456,6 +481,7 @@ def clear_suspense(conn: sqlite3.Connection, tally: TallyClient, client_id: int,
                 total.messages.append(f"Line {txn_id}: could not create ledger {name}: {created.messages}")
                 continue
             conn.execute("INSERT OR IGNORE INTO ledgers (client_id, name, parent) VALUES (?, ?, ?)", (client_id, name, group))
+            log(conn, actor, "LEDGER_CREATE", entity_type="ledger", entity_id=name, new={"group": group})
             ledgers[name] = Ledger(name, group)
             target = name
         if target not in ledgers:
@@ -465,12 +491,22 @@ def clear_suspense(conn: sqlite3.Connection, tally: TallyClient, client_id: int,
         result = tally.import_vouchers(client["tally_company"], [suspense.clearing_journal(r, target)])
         if result.ok:
             conn.execute("UPDATE transactions SET status = 'cleared', resolved_ledger = ? WHERE id = ?", (target, txn_id))
-            classify.learn_from_staff(conn, client_id, r["narration"], r["debit"] > 0, target)
+            remember = remember_ids is None or txn_id in remember_ids
+            if remember:
+                classify.learn_from_staff(conn, client_id, r["narration"], r["debit"] > 0, target,
+                                          source="client_reply", actor=actor)
+            log(conn, actor, "SUSPENSE_CLEAR", entity_type="transaction", entity_id=txn_id,
+                old=settings.suspense_ledger, new=target, detail={"remember_rule": remember})
             total.created += 1
         else:
             total.errors += 1
             total.messages.append(f"Line {txn_id}: {'; '.join(result.messages)}")
-    log(conn, actor, "clear_suspense", {"client_id": client_id, "created": total.created, "errors": total.errors})
+    for (qid,) in conn.execute("SELECT DISTINCT q.id FROM client_queries q JOIN client_query_items i ON i.query_id = q.id "
+                               "WHERE q.client_id = ? AND q.status = 'answered'", (client_id,)).fetchall():
+        left = conn.execute("SELECT COUNT(*) FROM client_query_items i JOIN transactions t ON t.id = i.transaction_id "
+                            "WHERE i.query_id = ? AND t.status != 'cleared'", (qid,)).fetchone()[0]
+        if not left:
+            conn.execute("UPDATE client_queries SET status = 'closed' WHERE id = ?", (qid,))
     return total
 
 
