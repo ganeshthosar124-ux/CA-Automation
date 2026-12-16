@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}GST - {{ client.name }}{% endblock %}
+{% macro rs(v) %}{% if v is not none %}{{ '{:,.2f}'.format(v / 100) }}{% endif %}{% endmacro %}
+{% macro tax(x) %}{{ rs(x.igst + x.cgst + x.sgst + x.cess) }}{% endmacro %}
+{% macro start(x) %}<td>{{ x.gstin }}<br><span class="small muted">{{ x.name }}</span></td><td>{{ x.number }}</td><td>{{ x.date }}</td><td class="num">{{ rs(x.tax) }}</td>{% endmacro %}
+{% block body %}
+{% set url = '/client/%d/gst/%d'|format(client.id, rec.id) %}
+{% set purchase = rec.kind == '2b' %}
+<h1>{{ client.name }}: {{ 'GSTR-2B against books' if purchase else 'GSTR-1 against 3B and books' }} <span class="muted small">{{ rec.period }}</span></h1>
+<p><a href="/client/{{ client.id }}/gst">Back to GST</a> &middot; <a href="{{ url }}/excel">Download Excel</a></p>
+{% if res.warnings %}<div class="card"><h2>Please check</h2><ul>{% for w in res.warnings %}<li>{{ w }}</li>{% endfor %}</ul></div>{% endif %}
+
+{% for key, other, title, short in [('lines', 'gstr3b', 'GSTR-1 against GSTR-3B', 'GSTR-3B'), ('months', 'books', 'GSTR-1 against sales books', 'Books')] if res[key] %}
+<div class="card"><h2>{{ title }}</h2><table><tr><th>Month</th><th>Supply</th><th>Taxable: GSTR-1</th><th>{{ short }}</th><th>Difference</th><th>Tax: GSTR-1</th><th>{{ short }}</th><th>Difference</th><th></th></tr>
+{% for x in res[key] %}<tr {% if not x.ok %}class="attn"{% endif %}><td>{{ x.period }}</td><td>{{ buckets.get(x.bucket, 'All sales') }}</td>
+<td class="num">{{ rs(x.gstr1.taxable) }}</td><td class="num">{{ rs(x[other].taxable) }}</td><td class="num">{{ rs(x['diff'].taxable) }}</td>
+<td class="num">{{ tax(x.gstr1) }}</td><td class="num">{{ tax(x[other]) }}</td><td class="num">{{ tax(x['diff']) }}</td><td>{{ 'Agrees' if x.ok else 'Differs' }}</td></tr>{% endfor %}</table></div>{% endfor %}
+
+{% if purchase %}<div class="card"><h2>Summary</h2><table><tr><th>Result</th><th>Documents</th><th>Tax in GSTR-2B</th><th>Tax in books</th></tr>
+{% for s in statuses %}<tr><td>{{ labels[s] }}</td><td class="num">{{ res.summary[s]['count'] }}</td><td class="num">{{ rs(res.summary[s].portal_tax) }}</td><td class="num">{{ rs(res.summary[s].books_tax) }}</td></tr>{% endfor %}
+<tr><td>ITC marked not available in GSTR-2B</td><td></td><td class="num">{{ rs(res.itc_not_available) }}</td><td></td></tr></table></div>{% endif %}
+
+{% if res.rows or purchase %}
+{% set checks = [('deadline', 'Sec 16(4) last date'), ('rule37', '180 days'), ('rcm', 'Reverse charge')] if purchase else [] %}
+<div class="tabs">{% for s in statuses %}<a class="{{ 'on' if show == s }}" href="{{ url }}?show={{ s }}">{{ labels[s] }} ({{ res.summary[s]['count'] if purchase else res.summary[s] }})</a>{% endfor %}
+{% for s, t in checks %}<a class="{{ 'on' if show == s }}" href="{{ url }}?show={{ s }}">{{ t }} ({{ res.compliance[s]|length }})</a>{% endfor %}</div>
+<div class="card"><table>
+{% if purchase and show == 'deadline' %}<tr><th>Supplier</th><th>Number</th><th>Date</th><th>Tax</th><th>Last date to claim</th><th>Days left</th><th>Where</th></tr>
+{% for x in res.compliance.deadline[:limit] %}<tr {% if x.state != 'open' %}class="attn"{% endif %}>{{ start(x) }}<td>{{ x.last_date }}</td><td>{{ 'over' if x.state == 'expired' else x.days_left }}</td><td>{{ x.where }}</td></tr>{% endfor %}
+{% elif purchase and show == 'rule37' %}<tr><th>Supplier</th><th>Number</th><th>Date</th><th>Tax</th><th>180 days ended</th><th>Unpaid</th><th>ITC to reverse</th><th></th></tr>
+{% for x in res.compliance.rule37[:limit] %}<tr>{{ start(x) }}<td>{{ x.due }}</td><td class="num">{{ rs(x.unpaid) }}</td><td class="num">{{ rs(x.reverse) }}</td><td>{{ x.state }}</td></tr>{% endfor %}
+{% elif purchase and show == 'rcm' %}<tr><th>Supplier</th><th>Number</th><th>Date</th><th>Tax</th><th>Where</th></tr>
+{% for x in res.compliance.rcm[:limit] %}<tr>{{ start(x) }}<td>{{ x.where }}</td></tr>{% endfor %}
+{% else %}<tr><th>Party</th><th>Portal number</th><th>Date</th><th>Taxable</th><th>Tax</th><th>Books number</th><th>Date</th><th>Taxable</th><th>Tax</th><th>Remark</th></tr>
+{% for r in rows %}{% set d = r.portal or r.books %}<tr><td>{{ d.gstin }}<br><span class="small muted">{{ d.name or (r.books.name if r.books else '') }}</span></td>
+{% for x in [r.portal, r.books] %}{% if x %}<td>{{ x.number }}{% if x.kind != 'INV' %} <span class="badge">{{ x.kind }}</span>{% endif %}</td><td>{{ x.date }}</td><td class="num">{{ rs(x.taxable) }}</td><td class="num">{{ rs(x.tax) }}</td>{% else %}<td colspan="4" class="muted">not found</td>{% endif %}{% endfor %}<td>{{ r.remark }}</td></tr>
+{% else %}<tr><td colspan="10" class="muted">Nothing here.</td></tr>{% endfor %}{% endif %}</table>
+<p class="small muted">The screen shows up to {{ limit }} lines per list. The Excel has all of them.</p></div>{% endif %}
+{% endblock %}

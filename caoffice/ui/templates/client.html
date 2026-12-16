@@ -2,6 +2,7 @@
 {% block title %}{{ client.name }} - CA Office{% endblock %}
 {% block body %}
 <h1>{{ client.name }} <span class="muted small">Tally: {{ client.tally_company }}</span></h1>
+<p><a href="/client/{{ client.id }}/gst">GST reconciliation</a></p>
 
 <div class="card"><div class="row">
 <form method="post" action="/client/{{ client.id }}/sync"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">1. Sync ledgers from Tally ({{ ledgers|length }})</button></form>

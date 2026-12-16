@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from caoffice.security.vault import load_or_create_key
 from caoffice.security import audit_log as audit
 from caoffice.security import backup
 from caoffice.core import db
@@ -158,7 +159,7 @@ def test_backup_roundtrip(tmp_path, vault):
     assert not raw.startswith(b"SQLite format 3") and b"backup me" not in raw      # still encrypted
     rc = db.connect(restored / "data" / "caoffice.db")
     assert rc.execute("SELECT COUNT(*) FROM audit_logs WHERE detail = 'backup me'").fetchone()[0] == 1
-    assert (restored / "secrets" / "master.key").read_bytes() == settings.key_file.read_bytes()
+    assert (restored / "secrets" / "master.key").read_bytes() == load_or_create_key()   # plain key; on Windows the live file is DPAPI-wrapped
     assert list((restored / "data" / "files").rglob("*.enc"))
 
 

@@ -106,8 +106,38 @@ This keeps two same-day lines with the same amount and no reference apart.
   AM a check confirms every folder has a fresh copy that matches its SHA-256. If not, partners see a
   red alert on the home page until a good backup is made.
 
+## GST reconciliation (first version done)
+
+`plugins/gst/`: `readers.py` (GSTR-2B JSON/Excel, GSTR-1 and GSTR-3B JSON, purchase and sales registers),
+`recon.py` (matching, no AI), `service.py` (saved results, Excel), with screens in `ui/gst_routes.py`.
+
+* Purchases: GSTR-2B against books gives matched, amount differs, probable, only in portal, only in books.
+  It also lists the section 16(4) last date, the 180-day rule (Rule 37) and reverse charge.
+* Sales: GSTR-1 against GSTR-3B by month and type of supply, and GSTR-1 against the sales register by
+  month and by invoice.
+* Amounts are whole paise, and every run proves that each document is in exactly one list.
+* Sections that are not compared (imports, ISD, GSTR-1 amendments, e-commerce) are named on the screen.
+* Books come from an Excel/CSV register. Reading them straight from Tally is not built.
+* Tested only on made-up files in the portal's layout, not yet on a real download.
+
+## Feature list compared with CAtool
+
+Made by using CAtool 0.9.18 normally (its screens only). Nothing of its code or design is used.
+
+| Feature | CA Office |
+|---|---|
+| Bank statement to Tally, with suspense and approval | Already there |
+| Office use from several PCs, logins, encrypted backup | Already there |
+| GSTR-2B against books, 16(4), Rule 37, RCM | Built (this module) |
+| GSTR-1 against GSTR-3B against books | Built (this module) |
+| Audit reports: trial balance, TDS/TCS working, cash limits, journal scrutiny, variance, balance sheet checks, 3CD clauses 31 and 44 | Partly: red flags on bank entries only |
+| GSTR-9 / 9C working from the year's returns | Not built |
+| Share accounting: contract notes to FIFO gains and vouchers | Not built |
+| 26AS / AIS / TIS party-wise Excel | Not built |
+| Automatic download from the income-tax and GST portals with saved passwords | Not built: needs the partner's decision |
+| Emailing reports, client list import from Excel | Not built |
+| PDF editor, opening old Tally data folders, phone control | Not planned |
+
 ## Next
 
-All 6 milestones of the master spec are built. Next: install on the office PC (Dropbox + Tally there),
-then the compliance plugins (GST, TDS, ITR and tax audit, ROC) on BaseCompliancePlugin.
-
+Audit reports, GSTR-9/9C, 26AS/AIS reading, share accounting, then ROC, on BaseCompliancePlugin.
