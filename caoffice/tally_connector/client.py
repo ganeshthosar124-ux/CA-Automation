@@ -21,6 +21,20 @@ class TallyError(RuntimeError):
     pass
 
 
+# Audit fix T1: a ledger name with a double quote or a control character could break out of the
+# NAME="..." attribute and change what Tally is told to do. Such names are refused outright.
+_BAD_NAME = re.compile(r'["\x00-\x1f\x7f]')
+
+
+def ledger_name_problem(name: str) -> str | None:
+    """Why this new ledger name can't be sent to Tally, or None if it is fine."""
+    if not name or not name.strip():
+        return "the name is empty"
+    if _BAD_NAME.search(name):
+        return "the name has a double quote or a control character, which Tally import can't take safely"
+    return None
+
+
 @dataclass
 class Ledger:
     name: str
@@ -306,12 +320,15 @@ class TallyClient:
         return self._import_result(self._post(body))
 
     def create_ledger(self, company: str, name: str, parent: str) -> ImportResult:
+        problem = ledger_name_problem(name)
+        if problem:
+            raise TallyError(f"Ledger '{name}' not created: {problem}")
         body = f"""<ENVELOPE>
 <HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>
 <BODY><IMPORTDATA>
 <REQUESTDESC><REPORTNAME>All Masters</REPORTNAME><STATICVARIABLES><SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY></STATICVARIABLES></REQUESTDESC>
 <REQUESTDATA><TALLYMESSAGE xmlns:UDF="TallyUDF">
-<LEDGER NAME="{escape(name)}" ACTION="Create"><NAME>{escape(name)}</NAME><PARENT>{escape(parent)}</PARENT></LEDGER>
+<LEDGER NAME={quoteattr(name)} ACTION="Create"><NAME>{escape(name)}</NAME><PARENT>{escape(parent)}</PARENT></LEDGER>
 </TALLYMESSAGE></REQUESTDATA>
 </IMPORTDATA></BODY></ENVELOPE>"""
         return self._import_result(self._post(body))

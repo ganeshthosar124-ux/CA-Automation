@@ -20,7 +20,7 @@ from caoffice.core.db import next_client_code
 from caoffice.core.config import settings
 from caoffice.security.vault import Vault
 from caoffice.tally_connector import preflight
-from caoffice.tally_connector.client import ImportResult, Ledger, TallyClient, TallyError, Voucher
+from caoffice.tally_connector.client import ImportResult, Ledger, TallyClient, TallyError, Voucher, ledger_name_problem
 
 
 class PermissionDenied(Exception):
@@ -958,6 +958,10 @@ def clear_suspense(conn: sqlite3.Connection, tally: TallyClient, client_id: int,
                 continue
             if group not in groups:
                 total.messages.append(f"Group '{group}' for new ledger '{name}' is not in Tally; those lines were skipped.")
+                continue
+            problem = ledger_name_problem(name)
+            if problem:
+                total.messages.append(f"New ledger '{name}' was not created: {problem}. Rename it; those lines were skipped.")
                 continue
             created = tally.create_ledger(company, name, group)
             if not created.ok:

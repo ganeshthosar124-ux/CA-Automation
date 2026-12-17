@@ -298,3 +298,17 @@ def test_s2_backup_spread_over_many_chunks_still_restores(tmp_path, vault, monke
     backup.make_backup_keys(priv, "correct horse battery")
     out = backup.make_backup([tmp_path / "b1"], keep=2)
     assert "Backup OK" in backup.verify_backup(out[0], priv, "correct horse battery")
+
+
+def test_t1_ledger_name_with_a_quote_never_reaches_tally():
+    import xml.etree.ElementTree as ET
+    from caoffice.tally_connector.client import TallyClient, TallyError
+    sent = []
+    c = TallyClient.__new__(TallyClient)
+    c._post = lambda body: sent.append(body) or ET.fromstring("<R><CREATED>1</CREATED></R>")
+    with pytest.raises(TallyError):
+        c.create_ledger("Co", 'Rent" ACTION="Alter', "Indirect Expenses")
+    assert sent == []
+    c.create_ledger("Co", "Rent & <Maintenance>", "Indirect Expenses")     # ordinary odd characters still work
+    led = ET.fromstring(sent[0]).find(".//LEDGER")
+    assert led.get("NAME") == "Rent & <Maintenance>" and led.get("ACTION") == "Create"
