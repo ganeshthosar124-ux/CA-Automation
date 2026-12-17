@@ -234,3 +234,36 @@ def test_a4_statement_without_balance_column_is_accepted_by_one_approver(tmp_pat
     if d.passed:
         pytest.skip("reader passed a statement without balances")
     assert workflow.accept_statement(conn, sid, PARTNER, "no balance column in this bank's export") == "released"
+
+
+# ---------------------------------------------------------------- S1 office certificate is not an authority
+def test_s1_office_certificate_cannot_vouch_for_other_sites():
+    from datetime import datetime, timedelta, timezone
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    from caoffice.security import tls
+
+    cert_file, key_file = tls.cert_paths()
+    names, ips = tls._names()
+    # an old-style certificate (a certificate authority) for the same names, as made before the fix
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "old")])
+    now = datetime.now(timezone.utc)
+    old = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject).public_key(key.public_key())
+           .serial_number(1).not_valid_before(now).not_valid_after(now + timedelta(days=3000))
+           .add_extension(x509.SubjectAlternativeName([x509.DNSName(n) for n in names] +
+                                                      [x509.IPAddress(i) for i in ips]), critical=False)
+           .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+           .sign(key, hashes.SHA256()))
+    cert_file.parent.mkdir(parents=True, exist_ok=True)
+    cert_file.write_bytes(old.public_bytes(serialization.Encoding.PEM))
+    key_file.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                           serialization.NoEncryption()))
+    tls.ensure_certificate()
+    cert = x509.load_pem_x509_certificate(cert_file.read_bytes())
+    assert cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca is False
+    assert cert.extensions.get_extension_for_class(x509.KeyUsage).value.key_cert_sign is False

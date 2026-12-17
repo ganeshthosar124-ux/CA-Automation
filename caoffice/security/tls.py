@@ -47,7 +47,7 @@ def ensure_certificate(days: int = 3650) -> tuple[Path, Path]:
         san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
         have = set(san.get_values_for_type(x509.DNSName)) | {str(i) for i in san.get_values_for_type(x509.IPAddress)}
         fresh = cert.not_valid_after_utc > datetime.now(timezone.utc) + timedelta(days=30)
-        if fresh and set(names) | {str(i) for i in ips} <= have:
+        if fresh and set(names) | {str(i) for i in ips} <= have and not _is_authority(cert):
             return cert_file, key_file
     cert_file.parent.mkdir(parents=True, exist_ok=True)
     key = ec.generate_private_key(ec.SECP256R1())
@@ -59,7 +59,13 @@ def ensure_certificate(days: int = 3650) -> tuple[Path, Path]:
             .not_valid_after(now + timedelta(days=days))
             .add_extension(x509.SubjectAlternativeName([x509.DNSName(n) for n in names] +
                                                        [x509.IPAddress(i) for i in ips]), critical=False)
-            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            # Audit fix S1: a plain server certificate, NOT a certificate authority. Staff PCs trust this one
+            # certificate for this server only; whoever copies its key cannot make certificates for other
+            # websites (a bank, Gmail) that the staff PCs would trust.
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=False, key_encipherment=False,
+                                         data_encipherment=False, key_agreement=False, key_cert_sign=False,
+                                         crl_sign=False, encipher_only=False, decipher_only=False), critical=True)
             .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
             .sign(key, hashes.SHA256()))
     key_file.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
@@ -70,3 +76,11 @@ def ensure_certificate(days: int = 3650) -> tuple[Path, Path]:
         pass
     cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
     return cert_file, key_file
+
+
+def _is_authority(cert: x509.Certificate) -> bool:
+    """Certificates made before the audit fix were certificate authorities: they are made again."""
+    try:
+        return cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+    except x509.ExtensionNotFound:
+        return False

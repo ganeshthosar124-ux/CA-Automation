@@ -33,7 +33,7 @@ Also recommended: turn on **BitLocker** on the server PC's drive (Windows Pro, f
    `.venv\Scripts\python -m caoffice backup-keys E:\caoffice_backup_private.pem`
 5. In TallyPrime, go to F1 > Settings > Connectivity and set *TallyPrime acts as* to **Both**, port **9000**.
 6. Double-click `start.bat`. On the server PC, open https://localhost:8000 and create the partner login.
-   Add staff from **Users, log & backup**. Other PCs open `https://<server-pc-name>:8000`. The first time, each staff PC downloads `https://<server-pc-name>:8000/office-cert.crt`, opens it, and installs it under "Trusted Root Certification Authorities", so the browser trusts the office server.
+   Add staff from **Users, log & backup**. Other PCs open `https://<server-pc-name>:8000`. The first time, each staff PC downloads `https://<server-pc-name>:8000/office-cert.crt`, opens it, and installs it under "Trusted Root Certification Authorities", so the browser trusts the office server. Since the December 2026 audit fix this is a plain certificate for the office server only (it cannot vouch for any other website). After updating, remove the old "CA Office" certificate from each staff PC (certmgr.msc > Trusted Root Certification Authorities) and install the new one.
 
 ## Daily use
 
