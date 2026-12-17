@@ -267,3 +267,34 @@ def test_s1_office_certificate_cannot_vouch_for_other_sites():
     cert = x509.load_pem_x509_certificate(cert_file.read_bytes())
     assert cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca is False
     assert cert.extensions.get_extension_for_class(x509.KeyUsage).value.key_cert_sign is False
+
+
+def test_s2_backup_never_writes_the_plain_zip_with_the_master_key_to_disk(tmp_path, vault, monkeypatch):
+    import zipfile
+    from caoffice.security import backup
+    from caoffice.security.vault import load_or_create_key
+    written_to = []
+
+    class Spy(zipfile.ZipFile):
+        def __init__(self, file, *a, **k):
+            written_to.append(file)
+            super().__init__(file, *a, **k)
+
+    monkeypatch.setattr(backup.zipfile, "ZipFile", Spy)
+    priv = tmp_path / "usb" / "backup_private.pem"
+    backup.make_backup_keys(priv, "correct horse battery")
+    out = backup.make_backup([tmp_path / "b1"], keep=2)
+    writes = [f for f in written_to if isinstance(f, (str, __import__("os").PathLike))]
+    assert writes == [], f"a plain zip file was written to disk: {writes}"
+    assert load_or_create_key() not in out[0].read_bytes()
+    assert "Backup OK" in backup.verify_backup(out[0], priv, "correct horse battery")
+
+
+def test_s2_backup_spread_over_many_chunks_still_restores(tmp_path, vault, monkeypatch):
+    from caoffice.security import backup
+    monkeypatch.setattr(backup, "CHUNK", 1000)       # force dozens of chunks
+    vault.store(bytes(range(256)) * 200, "big.pdf")
+    priv = tmp_path / "usb" / "backup_private.pem"
+    backup.make_backup_keys(priv, "correct horse battery")
+    out = backup.make_backup([tmp_path / "b1"], keep=2)
+    assert "Backup OK" in backup.verify_backup(out[0], priv, "correct horse battery")
