@@ -507,8 +507,10 @@ def reclassify(cid: int, ctx: Ctx = Depends(require("prepare"))):
     """Ask the AI again about lines still in Suspense that nobody has approved yet."""
     totals = {"rule": 0, "ai": 0, "suspense": 0}
     with session() as conn:
-        for (sid,) in conn.execute("SELECT DISTINCT statement_id FROM transactions WHERE client_id = ? "
-                                   "AND status = 'needs_review' AND source = 'suspense'", (cid,)).fetchall():
+        sids = [r[0] for r in conn.execute("SELECT DISTINCT statement_id FROM transactions WHERE client_id = ? "
+                                           "AND status = 'needs_review' AND source = 'suspense'", (cid,)).fetchall()]
+    for sid in sids:          # S4: one short write per statement, never a write lock held across AI calls
+        with session() as conn:
             for k, v in workflow.classify_statement(conn, _llm_or_none(), sid, actor=ctx.actor).items():
                 totals[k] += v
     return flash(f"/client/{cid}", f"Checked again: {totals['rule']} by past entries, {totals['ai']} by AI, "
@@ -788,7 +790,10 @@ def statement_recheck(cid: int, sid: int, ctx: Ctx = Depends(require("prepare"))
             issues = workflow.recheck_statement(conn, sid, ctx.actor)
         except ValueError as exc:
             return flash(f"/client/{cid}/statements/{sid}", str(exc))
-        if not issues:
+    if not issues:
+        # Audit fix S4: the check is committed first; the AI then works on a fresh connection, so other
+        # staff are not locked out of the database while it runs (as for uploads, C6).
+        with session() as conn:
             workflow.classify_statement(conn, _llm_or_none(), sid, actor=ctx.actor)
     if issues:
         return flash(f"/client/{cid}/statements/{sid}", f"Still {len(issues)} problem(s).")
@@ -807,6 +812,7 @@ def statement_accept(cid: int, sid: int, reason: str = Form(...), ctx: Ctx = Dep
         if outcome == "waiting_second":
             return flash(f"/client/{cid}/statements/{sid}", "Your acceptance is recorded. The balance check does not "
                          "pass, so a second partner or manager must also accept before the lines are released.")
+    with session() as conn:                     # S4: AI on a fresh connection, after the release is committed
         workflow.classify_statement(conn, _llm_or_none(), sid, actor=ctx.actor)
     return flash(f"/client/{cid}", "Statement accepted with your reason (recorded in the activity log).")
 

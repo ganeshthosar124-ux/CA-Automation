@@ -127,3 +127,41 @@ def test_red_flags_tab_and_close(web):
     assert "Red flag closed" in r.text
     with db.session() as conn:
         assert conn.execute("SELECT status FROM audit_flags WHERE id = ?", (fid,)).fetchone()[0] == "dismissed"
+
+
+def test_check_again_runs_the_ai_after_the_database_is_free(web, monkeypatch):
+    """Audit fix S4: 'Check again' commits first; the AI step then runs without holding the write lock."""
+    from caoffice.ui import web as webmod
+    r = login(web, "ganesh", "Partner2026!x")
+    token = csrf_of(r.text)
+    with db.session() as conn:
+        conn.execute("INSERT OR IGNORE INTO ledgers (client_id, name, parent) VALUES (1, 'SBI Current', 'Bank Accounts')")
+    bad = b"Opening Balance,1000.00\nDate,Narration,Debit,Credit,Balance\n01/09/2026,A,100,,900\n02/09/2026,B,,50,951\n"
+    web.post("/client/1/statement", data={"bank_ledger": "SBI Current", "csrf": token},
+             files={"file": ("sbi.csv", bad, "text/csv")}, follow_redirects=True)
+    with db.session() as conn:
+        sid = conn.execute("SELECT id FROM statements WHERE gate = 'halted' AND bank_ledger = 'SBI Current' "
+                           "ORDER BY id DESC").fetchone()[0]
+        tid = conn.execute("SELECT id FROM transactions WHERE statement_id = ? ORDER BY id DESC", (sid,)).fetchone()[0]
+    web.post(f"/client/1/statements/{sid}/fix", data={"txn_id": tid, "debit": 0, "credit": 50, "balance": 950,
+                                                      "reason": "checked PDF", "csrf": token})
+    seen = {}
+    real = webmod.workflow.classify_statement
+
+    def spy(conn, llm, statement_id, actor="agent"):
+        other = db.connect()
+        other.execute("PRAGMA busy_timeout = 0")
+        try:
+            other.execute("BEGIN IMMEDIATE")          # another member of staff saving something
+            other.rollback()
+            seen["free"] = True
+        except Exception:
+            seen["free"] = False
+        finally:
+            other.close()
+        return real(conn, llm, statement_id, actor)
+
+    monkeypatch.setattr(webmod.workflow, "classify_statement", spy)
+    r = web.post(f"/client/1/statements/{sid}/recheck", data={"csrf": token}, follow_redirects=True)
+    assert "Balance check passed" in r.text
+    assert seen == {"free": True}
