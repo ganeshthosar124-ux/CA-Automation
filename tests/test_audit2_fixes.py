@@ -1,4 +1,4 @@
-"""Tests for the fixes from the second audit (16 Dec 2026). Each test failed on abb8d83."""
+"""Tests for the fixes from the second audit (16 Dec 2026). Each test failed on the trial copy (abb8d83), except the two marked as guards, which check that a fix did not break what already worked."""
 import pandas as pd
 import pytest
 
@@ -25,7 +25,7 @@ def test_a1_plain_receipt_mentioning_charges_is_not_bank_charges():
     assert bank_item("BY CLG CHARGES RECOVERED FROM MEHTA", False, LEDGERS) is None
 
 
-def test_a1_real_bank_charges_still_found_and_reversals_too():
+def test_a1_real_bank_charges_still_found_and_reversals_too():  # guard
     assert bank_item("SMS CHRG FOR QTR", True, LEDGERS)[0] == "Bank Charges"
     assert bank_item("IMPS CHARGES INCL GST", True, LEDGERS)[0] == "Bank Charges"
     assert bank_item("RVSL AMB CHRG AUG26", False, LEDGERS)[0] == "Bank Charges"
@@ -290,7 +290,7 @@ def test_s2_backup_never_writes_the_plain_zip_with_the_master_key_to_disk(tmp_pa
     assert "Backup OK" in backup.verify_backup(out[0], priv, "correct horse battery")
 
 
-def test_s2_backup_spread_over_many_chunks_still_restores(tmp_path, vault, monkeypatch):
+def test_s2_backup_spread_over_many_chunks_still_restores(tmp_path, vault, monkeypatch):  # guard
     from caoffice.security import backup
     monkeypatch.setattr(backup, "CHUNK", 1000)       # force dozens of chunks
     vault.store(bytes(range(256)) * 200, "big.pdf")
