@@ -1,6 +1,11 @@
 """Tests for the fixes from the second audit (16 Dec 2026). Each test failed on abb8d83."""
+import pandas as pd
+import pytest
+
 from caoffice.ai_engine.classify import bank_item, learn_from_staff, propose
 from caoffice.core import db
+from caoffice.plugins.bookkeeping import workflow
+from caoffice.security.auth import User
 from caoffice.tally_connector.client import Ledger
 
 LEDGERS = [Ledger("Bank Charges", "Indirect Expenses"), Ledger("Professional Fees Received", "Indirect Incomes"),
@@ -39,3 +44,80 @@ def test_a1_bank_charges_need_a_person_and_party_rule_wins(tmp_path, vault):
     p = propose(conn, None, cid, "HDFC Bank", led, lines)
     assert p[1].ledger == "Bank Charges" and p[1].confidence < 0.9          # shown to a person
     assert p[2].ledger == "Kumar Transport"
+
+
+# ---------------------------------------------------------------- A2 corrected re-upload of a statement on hold
+
+PARTNER = User(1, "ganesh", "Ganesh", "partner", False)
+MANAGER = User(3, "shan", "Shan", "manager", False)
+STAFF = User(2, "ravi", "Ravi", "staff", False)
+
+ROWS = [
+    ["HDFC BANK Ltd.", None, None, None, None, None, None],
+    [None] * 7,
+    ["Date", "Narration", "Chq./Ref.No.", "Value Dt", "Withdrawal Amt.", "Deposit Amt.", "Closing Balance"],
+    ["01/09/26", "NEFT/RAJESH TRADERS/INV 210", "N123", "01/09/26", "5,000.00", None, "95,000.00"],
+    ["02/09/26", "UPI/412398/MEHTA ENTERPRISES/mehta@okaxis", "U1", "02/09/26", None, "20,000.00", "1,15,000.00"],
+    ["03/09/26", "SMS CHRG FOR QTR", "", "03/09/26", "17.70", None, "1,14,982.30"],
+    [None] * 7,
+    ["STATEMENT SUMMARY", None, None, None, None, None, None],
+    ["Opening Balance", "Dr Count", "Cr Count", "Debits", "Credits", "Closing Bal", None],
+    ["1,00,000.00", "2", "1", "5,017.70", "20,000.00", "1,14,982.30", None],
+]
+
+
+def _xlsx(tmp_path, name, rows):
+    p = tmp_path / name
+    pd.DataFrame(rows).to_excel(p, header=False, index=False)
+    return p.read_bytes()
+
+
+def _client(tmp_path, vault):
+    conn = db.connect(tmp_path / "t.db")
+    cid = workflow.add_client(conn, vault, "Demo", "Demo Pvt Ltd")
+    conn.execute("INSERT INTO ledgers (client_id, name, parent) VALUES (?, 'HDFC Bank', 'Bank Accounts')", (cid,))
+    return conn, cid
+
+
+def _misread():
+    bad = [r[:] for r in ROWS]
+    bad[5] = ["03/09/26", "SMS CHRG FOR QTR", "", "03/09/26", "71.70", None, "1,14,982.30"]
+    return bad
+
+
+def test_a2_corrected_reupload_brings_in_every_line(tmp_path, vault):
+    conn, cid = _client(tmp_path, vault)
+    sid1, d1 = workflow.import_statement(conn, vault, None, cid, "HDFC Bank", "v1.xlsx", _xlsx(tmp_path, "v1.xlsx", _misread()))
+    assert not d1.passed
+    sid2, d2 = workflow.import_statement(conn, vault, None, cid, "HDFC Bank", "v2.xlsx", _xlsx(tmp_path, "v2.xlsx", ROWS))
+    assert d2.passed
+    new_in_v2 = conn.execute("SELECT COUNT(*) FROM transactions WHERE statement_id = ? AND status = 'needs_review'",
+                             (sid2,)).fetchone()[0]
+    assert new_in_v2 == 3
+    old = conn.execute("SELECT * FROM statements WHERE id = ?", (sid1,)).fetchone()
+    assert old["superseded_by"] == sid2
+    assert conn.execute("SELECT COUNT(*) FROM transactions WHERE status = 'halted'").fetchone()[0] == 0
+    # the old statement, with its misread line, can no longer be released by anyone
+    with pytest.raises(ValueError):
+        workflow.accept_statement(conn, sid1, PARTNER, "bank confirmed the figures by phone")
+    with pytest.raises(ValueError):
+        workflow.recheck_statement(conn, sid1, "ravi")
+
+
+def test_a2_a6_held_statement_overlapping_an_earlier_one_can_pass_check_again(tmp_path, vault):
+    """A held statement keeps all its lines, so 'Check again' can pass; lines already taken from the
+    earlier statement are marked as repeats when it is released, never posted twice."""
+    conn, cid = _client(tmp_path, vault)
+    first = ROWS[:4] + ROWS[6:8] + [ROWS[8], ["1,00,000.00", "1", "0", "5,000.00", "0.00", "95,000.00", None]]
+    sid0, d0 = workflow.import_statement(conn, vault, None, cid, "HDFC Bank", "aug.xlsx", _xlsx(tmp_path, "a.xlsx", first))
+    assert d0.passed
+    sid1, d1 = workflow.import_statement(conn, vault, None, cid, "HDFC Bank", "v1.xlsx",
+                                         _xlsx(tmp_path, "v1.xlsx", _misread()))
+    assert not d1.passed
+    lines = conn.execute("SELECT * FROM transactions WHERE statement_id = ? ORDER BY id", (sid1,)).fetchall()
+    assert len(lines) == 3                      # nothing dropped while on hold
+    workflow.fix_row(conn, lines[2]["id"], 17.70, 0, 114982.30, "ravi", "checked PDF page 1")
+    assert workflow.recheck_statement(conn, sid1, "ravi") == []
+    st = {r["status"]: r["n"] for r in conn.execute(
+        "SELECT status, COUNT(*) n FROM transactions WHERE statement_id = ? GROUP BY status", (sid1,))}
+    assert st == {"duplicate": 1, "needs_review": 2}

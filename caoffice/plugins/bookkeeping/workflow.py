@@ -286,7 +286,12 @@ def _save_statement(conn, client, document_id: int, account_id: int, bank_ledger
         seen[ident] += 1
         key = line_key(client_id, account_id, d, t.debit, t.credit, t.balance, seen[ident])
         legacy = idem_key(client_id, account_id, d, t.debit, t.credit, t.reference, t.balance)
-        if conn.execute("SELECT 1 FROM transactions WHERE idem_key IN (?, ?)", (key, legacy)).fetchone():
+        if gate == "halted":
+            # Audit fixes A2/A6: a statement on hold keeps ALL its lines (so 'Check again' sees the whole
+            # statement) and gives them no key yet (so a corrected file for the same period is not refused
+            # as 'already imported'). Keys are given, and repeats dropped, when it is released (_release).
+            key = None
+        elif conn.execute("SELECT 1 FROM transactions WHERE idem_key IN (?, ?)", (key, legacy)).fetchone():
             continue                      # already taken from an earlier (overlapping) statement
         conn.execute(
             """INSERT INTO transactions (statement_id, client_id, fy_id, bank_account_id, txn_date, value_date,
@@ -305,7 +310,34 @@ def _save_statement(conn, client, document_id: int, account_id: int, bank_ledger
         {"client_id": client_id, "document_id": document_id, "parser": data.parser, "rows": len(data.txns),
          "new": added, "already_imported": skipped, "gate": gate, "issues": len(data.issues),
          "opening_source": source})
+    if gate == "passed":
+        _supersede_held(conn, account_id, statement_id, start and start.isoformat(), end and end.isoformat(), actor)
     return statement_id, data
+
+
+def _supersede_held(conn, account_id: int, statement_id: int, period_from: Optional[str],
+                    period_to: Optional[str], actor: str) -> None:
+    """Audit fix A2: a statement that passed the gate and covers the whole period of a statement still on
+    hold for the same bank account replaces it. The old lines can then never be released by mistake
+    (including the misread line), and its good lines have already come in from the corrected file."""
+    if not period_from or not period_to:
+        return
+    for old in conn.execute(
+            "SELECT id FROM statements WHERE bank_account_id = ? AND gate = 'halted' AND superseded_by IS NULL "
+            "AND id != ? AND period_from >= ? AND period_to <= ?",
+            (account_id, statement_id, period_from, period_to)).fetchall():
+        conn.execute("UPDATE statements SET superseded_by = ?, balance_check = ? WHERE id = ?",
+                     (statement_id, f"Replaced by the corrected statement {statement_id}", old["id"]))
+        conn.execute("UPDATE transactions SET status = 'superseded' WHERE statement_id = ? AND status = 'halted'",
+                     (old["id"],))
+        log(conn, actor, "STATEMENT_SUPERSEDED", entity_type="statement", entity_id=old["id"],
+            new={"replaced_by": statement_id})
+
+
+def _not_superseded(st) -> None:
+    if st is not None and st["superseded_by"]:
+        raise ValueError(f"This statement was replaced by the corrected statement {st['superseded_by']}; "
+                         "it can no longer be changed or released.")
 
 
 def statement_rows(conn: sqlite3.Connection, statement_id: int) -> list[statements.Txn]:
@@ -324,15 +356,11 @@ def fix_row(conn: sqlite3.Connection, txn_id: int, debit: float, credit: float, 
     r = conn.execute("SELECT * FROM transactions WHERE id = ?", (txn_id,)).fetchone()
     if r is None or r["status"] != "halted":
         raise ValueError("Only lines of a halted statement can be corrected here.")
+    _not_superseded(conn.execute("SELECT * FROM statements WHERE id = ?", (r["statement_id"],)).fetchone())
     old = {"debit": r["debit"], "credit": r["credit"], "balance": r["balance"]}
-    same = conn.execute("SELECT COUNT(*) FROM transactions WHERE statement_id = ? AND id < ? AND txn_date = ? "
-                        "AND round(debit, 2) = ? AND round(credit, 2) = ? AND round(balance, 2) = ?",
-                        (r["statement_id"], txn_id, r["txn_date"], round(debit, 2), round(credit, 2),
-                         round(balance, 2))).fetchone()[0]
-    key = line_key(r["client_id"], r["bank_account_id"], r["txn_date"], round(debit, 2), round(credit, 2),
-                   round(balance, 2), same + 1)
-    conn.execute("UPDATE transactions SET debit = ?, credit = ?, balance = ?, idem_key = ? WHERE id = ?",
-                 (round(debit, 2), round(credit, 2), round(balance, 2), key, txn_id))
+    # The line key is given when the statement is released (audit fixes A2/A11), not here.
+    conn.execute("UPDATE transactions SET debit = ?, credit = ?, balance = ? WHERE id = ?",
+                 (round(debit, 2), round(credit, 2), round(balance, 2), txn_id))
     log(conn, actor, "ROW_FIX", entity_type="transaction", entity_id=txn_id, old=old,
         new={"debit": debit, "credit": credit, "balance": balance}, reason=reason)
 
@@ -344,6 +372,7 @@ def recheck_statement(conn: sqlite3.Connection, statement_id: int, actor: str) -
     from caoffice.parsers.verify import paise
 
     st = conn.execute("SELECT * FROM statements WHERE id = ?", (statement_id,)).fetchone()
+    _not_superseded(st)
     rows = statement_rows(conn, statement_id)
     opening, closing = st["printed_opening"], st["printed_closing"]
     if rows and all(r.balance is not None for r in rows):
@@ -381,6 +410,7 @@ def set_opening(conn: sqlite3.Connection, statement_id: int, opening: float, act
     st = conn.execute("SELECT * FROM statements WHERE id = ?", (statement_id,)).fetchone()
     if st is None or st["gate"] != "halted":
         raise ValueError("Only a statement on hold can be changed here.")
+    _not_superseded(st)
     conn.execute("UPDATE statements SET printed_opening = ? WHERE id = ?", (round(opening, 2), statement_id))
     log(conn, actor, "OPENING_SET", entity_type="statement", entity_id=statement_id,
         old=st["printed_opening"], new=round(opening, 2), reason=reason)
@@ -402,14 +432,36 @@ def accept_statement(conn: sqlite3.Connection, statement_id: int, user, reason: 
     actor = _require(user, "approve")
     if len(reason.strip()) < 10:
         raise ValueError("Write a proper reason (at least 10 characters).")
+    _not_superseded(conn.execute("SELECT * FROM statements WHERE id = ?", (statement_id,)).fetchone())
     _release(conn, statement_id, "accepted by " + actor)
     log(conn, actor, "STATEMENT_ACCEPT", entity_type="statement", entity_id=statement_id, reason=reason)
 
 
 def _release(conn, statement_id: int, check: str) -> None:
+    """Release a statement from hold. Each line now gets its line key; a line that an earlier or a
+    corrected statement already brought in is marked 'duplicate' and never posted (audit fix A2)."""
+    from collections import Counter
+
     conn.execute("UPDATE statements SET gate = 'passed', balance_check = ? WHERE id = ?", (check, statement_id))
-    conn.execute("UPDATE transactions SET status = 'needs_review' WHERE statement_id = ? AND status = 'halted'",
-                 (statement_id,))
+    seen: Counter = Counter()
+    dups = 0
+    for r in conn.execute("SELECT * FROM transactions WHERE statement_id = ? ORDER BY id", (statement_id,)).fetchall():
+        bal = None if r["balance"] is None else round(r["balance"], 2)
+        ident = (r["txn_date"], round(r["debit"], 2), round(r["credit"], 2), bal)
+        seen[ident] += 1
+        if r["status"] != "halted":
+            continue
+        key = line_key(r["client_id"], r["bank_account_id"], r["txn_date"], r["debit"], r["credit"], r["balance"],
+                       seen[ident])
+        legacy = idem_key(r["client_id"], r["bank_account_id"], r["txn_date"], r["debit"], r["credit"],
+                          r["reference"], r["balance"])
+        if conn.execute("SELECT 1 FROM transactions WHERE idem_key IN (?, ?) AND id != ?",
+                        (key, legacy, r["id"])).fetchone():
+            conn.execute("UPDATE transactions SET status = 'duplicate', idem_key = NULL WHERE id = ?", (r["id"],))
+            dups += 1
+        else:
+            conn.execute("UPDATE transactions SET status = 'needs_review', idem_key = ? WHERE id = ?", (key, r["id"]))
+    conn.execute("UPDATE statements SET duplicates_skipped = ? WHERE id = ?", (dups, statement_id))
     conn.execute("UPDATE documents SET status = 'parsed' WHERE id = (SELECT document_id FROM statements WHERE id = ?)",
                  (statement_id,))
 

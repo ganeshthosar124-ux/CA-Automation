@@ -299,6 +299,9 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("clients", "receipts_max", "REAL"),               # ... up to this amount per receipt
     ("clients", "payments_ledger", "TEXT"),            # small UPI payments -> this ledger (partner's policy)
     ("clients", "payments_max", "REAL"),
+    # second audit fixes (Dec 2026)
+    ("statements", "superseded_by", "INTEGER"),        # a corrected statement for the same period replaced it
+    ("transactions", "ledger_set_by", "TEXT"),         # who last set the ledger by hand (approver must differ)
 ]
 
 
@@ -367,6 +370,9 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     for table, column, decl in ADDED_COLUMNS:
         if column not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+    # Audit fix A2: a line of a statement on hold has no line key until the statement is released, so a
+    # corrected re-upload of the same period is never refused as 'already imported'.
+    conn.execute("UPDATE transactions SET idem_key = NULL WHERE status = 'halted' AND idem_key IS NOT NULL")
     if conn.execute("SELECT value FROM schema_info WHERE key = 'version'").fetchone() is None:
         conn.execute("INSERT INTO schema_info (key, value) VALUES ('version', ?)", (str(SCHEMA_VERSION),))
     conn.commit()           # never hold a write lock just for opening

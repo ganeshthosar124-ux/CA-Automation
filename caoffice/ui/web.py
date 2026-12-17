@@ -778,7 +778,10 @@ def statement_recheck(cid: int, sid: int, ctx: Ctx = Depends(require("prepare"))
     check_client(ctx, cid)
     with session() as conn:
         own_statement(conn, cid, sid)
-        issues = workflow.recheck_statement(conn, sid, ctx.actor)
+        try:
+            issues = workflow.recheck_statement(conn, sid, ctx.actor)
+        except ValueError as exc:
+            return flash(f"/client/{cid}/statements/{sid}", str(exc))
         if not issues:
             workflow.classify_statement(conn, _llm_or_none(), sid, actor=ctx.actor)
     if issues:
