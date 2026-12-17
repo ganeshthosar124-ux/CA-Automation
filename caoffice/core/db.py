@@ -302,6 +302,8 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     # second audit fixes (Dec 2026)
     ("statements", "superseded_by", "INTEGER"),        # a corrected statement for the same period replaced it
     ("transactions", "ledger_set_by", "TEXT"),         # who last set the ledger by hand (approver must differ)
+    ("statements", "accept_requested_by", "TEXT"),     # first approver of 'Accept anyway' (a second one releases)
+    ("statements", "accept_reason", "TEXT"),
 ]
 
 

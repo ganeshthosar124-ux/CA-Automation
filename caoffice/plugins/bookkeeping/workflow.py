@@ -427,14 +427,33 @@ def set_opening(conn: sqlite3.Connection, statement_id: int, opening: float, act
     return recheck_statement(conn, statement_id, actor)
 
 
-def accept_statement(conn: sqlite3.Connection, statement_id: int, user, reason: str) -> None:
-    """Partner/manager override, e.g. a statement with no running balance column. Reason is mandatory."""
+def accept_statement(conn: sqlite3.Connection, statement_id: int, user, reason: str) -> str:
+    """Partner/manager override with a mandatory reason. Returns 'released' or 'waiting_second'.
+    Audit fix A4: a statement with NO running balance column can be accepted by one partner or manager
+    (there is nothing more to check). When the statement HAS a balance column, the balance does not prove
+    the lines, so a second, different partner or manager must also accept before any line is released."""
     actor = _require(user, "approve")
     if len(reason.strip()) < 10:
         raise ValueError("Write a proper reason (at least 10 characters).")
-    _not_superseded(conn.execute("SELECT * FROM statements WHERE id = ?", (statement_id,)).fetchone())
-    _release(conn, statement_id, "accepted by " + actor)
-    log(conn, actor, "STATEMENT_ACCEPT", entity_type="statement", entity_id=statement_id, reason=reason)
+    st = conn.execute("SELECT * FROM statements WHERE id = ?", (statement_id,)).fetchone()
+    if st is None or st["gate"] != "halted":
+        raise ValueError("Only a statement on hold can be accepted.")
+    _not_superseded(st)
+    has_balance = conn.execute("SELECT 1 FROM transactions WHERE statement_id = ? AND balance IS NOT NULL LIMIT 1",
+                               (statement_id,)).fetchone() is not None
+    if has_balance and not st["accept_requested_by"]:
+        conn.execute("UPDATE statements SET accept_requested_by = ?, accept_reason = ? WHERE id = ?",
+                     (actor, reason.strip(), statement_id))
+        log(conn, actor, "STATEMENT_ACCEPT_REQUEST", entity_type="statement", entity_id=statement_id, reason=reason)
+        return "waiting_second"
+    if has_balance and st["accept_requested_by"] == actor:
+        raise ValueError("You already asked to accept this statement. Another partner or manager must accept it, "
+                         "because its balance check does not pass.")
+    check = "accepted by " + actor + (f" and {st['accept_requested_by']}" if has_balance else "")
+    _release(conn, statement_id, check)
+    log(conn, actor, "STATEMENT_ACCEPT", entity_type="statement", entity_id=statement_id, reason=reason,
+        new={"first_approver": st["accept_requested_by"], "balance_column": has_balance})
+    return "released"
 
 
 def _release(conn, statement_id: int, check: str) -> None:

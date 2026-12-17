@@ -801,9 +801,12 @@ def statement_accept(cid: int, sid: int, reason: str = Form(...), ctx: Ctx = Dep
     with session() as conn:
         own_statement(conn, cid, sid)
         try:
-            workflow.accept_statement(conn, sid, ctx.user, reason)
+            outcome = workflow.accept_statement(conn, sid, ctx.user, reason)
         except ValueError as exc:
             return flash(f"/client/{cid}/statements/{sid}", str(exc))
+        if outcome == "waiting_second":
+            return flash(f"/client/{cid}/statements/{sid}", "Your acceptance is recorded. The balance check does not "
+                         "pass, so a second partner or manager must also accept before the lines are released.")
         workflow.classify_statement(conn, _llm_or_none(), sid, actor=ctx.actor)
     return flash(f"/client/{cid}", "Statement accepted with your reason (recorded in the activity log).")
 

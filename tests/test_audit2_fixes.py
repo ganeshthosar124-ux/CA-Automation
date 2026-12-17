@@ -209,3 +209,28 @@ def test_a5_transfer_partner_not_marked_posted_when_contra_is_refused(tmp_path, 
         assert st == {ta: "posted", tb: "posted"}
     finally:
         server.shutdown()
+
+
+# ---------------------------------------------------------------- A4 'Accept anyway'
+def test_a4_statement_whose_balance_does_not_prove_needs_two_approvers(tmp_path, vault):
+    conn, cid = _client(tmp_path, vault)
+    sid, d = workflow.import_statement(conn, vault, None, cid, "HDFC Bank", "v1.xlsx",
+                                       _xlsx(tmp_path, "v1.xlsx", _misread()))
+    assert not d.passed
+    assert workflow.accept_statement(conn, sid, PARTNER, "client confirmed by phone") == "waiting_second"
+    assert conn.execute("SELECT COUNT(*) FROM transactions WHERE statement_id = ? AND status = 'halted'",
+                        (sid,)).fetchone()[0] == 3
+    with pytest.raises(ValueError):
+        workflow.accept_statement(conn, sid, PARTNER, "client confirmed by phone again")
+    assert workflow.accept_statement(conn, sid, MANAGER, "checked the PDF with Ganesh") == "released"
+    assert conn.execute("SELECT COUNT(*) FROM transactions WHERE statement_id = ? AND status = 'needs_review'",
+                        (sid,)).fetchone()[0] == 3
+
+
+def test_a4_statement_without_balance_column_is_accepted_by_one_approver(tmp_path, vault):
+    conn, cid = _client(tmp_path, vault)
+    nobal = b"Date,Narration,Debit,Credit\n01/09/2026,NEFT RAJESH,5000,\n02/09/2026,UPI MEHTA,,20000\n"
+    sid, d = workflow.import_statement(conn, vault, None, cid, "HDFC Bank", "n.csv", nobal)
+    if d.passed:
+        pytest.skip("reader passed a statement without balances")
+    assert workflow.accept_statement(conn, sid, PARTNER, "no balance column in this bank's export") == "released"

@@ -14,6 +14,7 @@ Closing {{ '{:,.2f}'.format(st.closing_balance) if st.closing_balance is not non
 Opening balance printed on the statement: <input name="opening" size="12" placeholder="e.g. 100000.00 (minus if overdrawn)" required>
 <input name="reason" size="24" placeholder="where it is printed" required><button class="secondary">Confirm opening</button></form>{% endif %}
 {% if st.gate == 'halted' and not st.superseded_by %}<p class="row"><form method="post" action="/client/{{ client.id }}/statements/{{ st.id }}/recheck"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Check again</button></form>
+{% if st.accept_requested_by %}<span class="small">{{ st.accept_requested_by }} asked to accept: "{{ st.accept_reason }}". A second partner or manager must accept too.</span>{% endif %}
 {% if me.can('approve') %}<form method="post" action="/client/{{ client.id }}/statements/{{ st.id }}/accept" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
 <input name="reason" size="50" placeholder="Reason for accepting without a full balance check" required><button class="secondary">Accept anyway</button></form>{% endif %}</p>{% endif %}
 </div>{% endif %}
