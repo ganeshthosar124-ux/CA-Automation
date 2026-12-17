@@ -257,6 +257,9 @@ BANK_ITEMS = [
                 r"int\s*on\s*fd|interest\s*credit", re.I), "cr",
      ("bank interest", "interest received", "interest income", "interest on fd", "interest on savings",
       "sb interest"), ("indirect incomes", "direct incomes")),
+    # Audit fix A1: charges are money the bank TAKES, so a credit counts only as a reversal of a charge;
+    # and a narration that names a party (UPI id, IFSC, UPI name) is a payment to or from that party,
+    # not a bank charge (see bank_item).
     (re.compile(r"chrg|charges|\bmdr\b|sound\s*box\s*rental|edc\s*rental|instaalert|sms\s*(chg|charges)|"
                 r"\bamb\b|annual\s*fee|card\s*fee|cheque\s*book|stamp\s*duty|\bgst\b.*\bchg", re.I), None,
      ("bank charges", "bank charges a/c", "bank charges & commission", "bank commission"), ("indirect expenses",)),
@@ -265,12 +268,28 @@ BANK_ITEMS = [
 ]
 
 
+REVERSAL = re.compile(r"\b(rvsl|rev|reversal|reversed|refund|rfnd)\b", re.I)
+IFSC = re.compile(r"\b[A-Z]{4}0[A-Z0-9]{6}\b", re.I)
+BANK_CHARGES = "bank charges"
+# Confidence for a bank-charges line: below the 0.9 bulk-approval line, so a person always looks at it.
+BANK_CHARGES_CONFIDENCE = 0.8
+
+
+def names_a_party(narration: str) -> bool:
+    """True when the narration carries the other party of a transfer: a UPI id, an IFSC code (NEFT/RTGS/
+    IMPS with a beneficiary) or the name a bank prints in a UPI narration. Such a line is a payment to or
+    from that party, even if its remark says 'charges' ('professional charges', 'freight charges')."""
+    return bool(upi_vpa(narration) or IFSC.search(narration) or upi_name(narration))
+
+
 def bank_item(narration: str, is_debit: bool, ledgers: list[Ledger]) -> Optional[tuple[str, str]]:
     """(ledger, what) for a bank-generated line, if the client's books have a suitable ledger."""
     for rx, direction, names, groups in BANK_ITEMS:
         if direction and direction != ("dr" if is_debit else "cr"):
             continue
         if not rx.search(narration):
+            continue
+        if names[0] == BANK_CHARGES and (names_a_party(narration) or (not is_debit and not REVERSAL.search(narration))):
             continue
         by_lower = {l.name.lower(): l.name for l in ledgers}
         for n in names:
@@ -310,8 +329,11 @@ def propose(conn: sqlite3.Connection, llm: Optional[LLM], client_id: int, bank_l
     for line in lines:
         is_debit = line["debit"] > 0
         item = bank_item(line["narration"], is_debit, ledgers)
+        if item and item[1] == BANK_CHARGES and rule_match(conn, client_id, line["narration"], is_debit) is not None:
+            item = None          # the client's own party rule wins over the generic 'charges' word (audit A1)
         if item and item[0] != bank_ledger:
-            proposals[line["id"]] = Proposal(item[0], voucher_type_for(line["debit"], item[0], by_name), 0.95,
+            conf = BANK_CHARGES_CONFIDENCE if item[1] == BANK_CHARGES else 0.95
+            proposals[line["id"]] = Proposal(item[0], voucher_type_for(line["debit"], item[0], by_name), conf,
                                              f"Entry made by the bank itself ({item[1]})", "rule")
             continue
         if (payments_ledger in by_name and is_debit and 0 < line["debit"] <= payments_max
