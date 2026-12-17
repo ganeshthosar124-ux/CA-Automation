@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Audit - {{ client.name }}{% endblock %}
+{% block body %}
+<h1>Audit reports: {{ client.name }} <span class="muted small">Tally: {{ client.tally_company }}</span></h1>
+<p><a href="/client/{{ client.id }}">Back to client</a></p>
+{% if me.can('prepare') %}<div class="card"><h2>Make the reports</h2>
+<form method="post" action="/client/{{ client.id }}/audit" class="row"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div><label>From</label><input type="date" name="from_date" value="{{ start }}" required></div>
+<div><label>To</label><input type="date" name="to_date" value="{{ end }}" required></div>
+<button>Read Tally and make reports</button></form>
+<p class="small muted">Open this company in Tally first. Tally is only read, never changed. A big company can take a few minutes.</p></div>{% endif %}
+<div class="card"><h2>Saved reports</h2><table><tr><th>Made on</th><th>Period</th><th>By</th></tr>
+{% for s in saved %}<tr><td><a href="/client/{{ client.id }}/audit/{{ s.id }}">{{ s.created_at[:16]|replace('T', ' ') }}</a></td><td>{{ s.from_date }} to {{ s.to_date }}</td><td>{{ s.created_by }}</td></tr>
+{% else %}<tr><td colspan="3" class="muted">None yet.</td></tr>{% endfor %}</table></div>
+{% endblock %}

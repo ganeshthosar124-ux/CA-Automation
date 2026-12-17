@@ -7,7 +7,8 @@ A tool that runs the firm's work on the office server PC, built only from free s
 list, then client answers, then clearing the suspense in Tally).
 **Also built:** GST reconciliation (GSTR-2B against purchases, GSTR-1 against 3B and sales). Open a client and
 click *GST reconciliation*. It reads files you download from the GST portal. It does not file anything.
-**Next modules:** audit reports, GSTR-9/9C, TDS, ITR (Computax), MCA/ROC.
+**Audit reports** are made from Tally, which is only read, never changed.
+**Next modules:** GSTR-9/9C, TDS, ITR (Computax), MCA/ROC.
 
 ## How client data is protected
 

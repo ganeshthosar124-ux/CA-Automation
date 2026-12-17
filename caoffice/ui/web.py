@@ -832,9 +832,10 @@ def client_settings(cid: int, source_folder: str = Form(""), receipts_ledger: st
                                                  else " Note: that folder is not visible on the server PC."))
 
 
-from . import gst_routes  # noqa: E402  (needs the helpers above)
+from . import audit_routes, gst_routes  # noqa: E402  (needs the helpers above)
 
 app.include_router(gst_routes.router)
+app.include_router(audit_routes.router)
 
 
 def health_status() -> dict:

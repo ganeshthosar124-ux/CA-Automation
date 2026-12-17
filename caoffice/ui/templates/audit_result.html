@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Audit - {{ client.name }}{% endblock %}
+{% block body %}
+{% set url = '/client/%d/audit/%d'|format(client.id, run.id) %}
+<h1>{{ client.name }}: audit reports <span class="muted small">{{ run.from_date }} to {{ run.to_date }} &middot; {{ res.vouchers }} vouchers</span></h1>
+<p><a href="/client/{{ client.id }}/audit">Back to audit</a>{% if current %} &middot; <a href="{{ url }}">All reports</a>{% endif %} &middot; <a href="{{ url }}/excel">Download Excel</a></p>
+{% if res.warnings %}<div class="card"><h2 class="err">Please check</h2><ul>{% for w in res.warnings %}<li>{{ w }}</li>{% endfor %}</ul></div>{% endif %}
+{% if current %}
+<div class="card" style="overflow-x:auto"><h2>{{ current.title }} ({{ current.rows|length }})</h2><p class="small muted">{{ current.note }}</p>
+<table><tr>{% for c in current.columns %}<th>{{ c }}</th>{% endfor %}</tr>
+{% for r in current.rows[:limit] %}<tr>{% for v in r %}{% if loop.index0 in current.money %}<td class="num">{% if v is not none %}{{ '{:,.2f}'.format(v) }}{% endif %}</td>{% else %}<td>{{ v }}</td>{% endif %}{% endfor %}</tr>
+{% else %}<tr><td colspan="{{ current.columns|length }}" class="muted">Nothing here.</td></tr>{% endfor %}</table>
+{% if current.rows|length > limit %}<p class="small muted">Showing {{ limit }} lines. The Excel has all of them.</p>{% endif %}</div>
+{% else %}
+<div class="card"><p class="muted small">Every line is a point to check, not a finding.</p><table><tr><th>Report</th><th>Lines</th><th>About</th></tr>
+{% for r in res.reports %}<tr {% if r.alert and r.rows %}class="attn"{% endif %}><td><a href="{{ url }}?show={{ r.key }}">{{ r.title }}</a></td><td class="num">{{ r.rows|length }}</td><td class="small muted">{{ r.note }}</td></tr>{% endfor %}</table></div>
+{% endif %}
+{% endblock %}

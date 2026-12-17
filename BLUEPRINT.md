@@ -120,6 +120,15 @@ This keeps two same-day lines with the same amount and no reference apart.
 * Books come from an Excel/CSV register. Reading them straight from Tally is not built.
 * Tested only on made-up files in the portal's layout, not yet on a real download.
 
+## Audit reports (first version done)
+
+`tally_connector/books.py` reads the whole books from Tally (Export requests only) and proves that opening +
+entries = Tally's own closing for every ledger. `plugins/audit/reports.py` makes 13 working papers: cash paid
+(40A(3)), cash received (269ST), loans (269SS/269T, clause 31), negative cash, TDS working, journals, repeated
+vouchers, balance sheet checks, parties without GSTIN/PAN, month-by-month figures, clause 44, GST ledgers and the
+trial balance. Limits come from `audit_rules/engine.py`. Tested on a stand-in for Tally, not yet on real Tally.
+TCS working and a clause-wise 3CD workbook are not built.
+
 ## Feature list compared with CAtool
 
 Made by using CAtool 0.9.18 normally (its screens only). Nothing of its code or design is used.
@@ -130,7 +139,7 @@ Made by using CAtool 0.9.18 normally (its screens only). Nothing of its code or 
 | Office use from several PCs, logins, encrypted backup | Already there |
 | GSTR-2B against books, 16(4), Rule 37, RCM | Built (this module) |
 | GSTR-1 against GSTR-3B against books | Built (this module) |
-| Audit reports: trial balance, TDS/TCS working, cash limits, journal scrutiny, variance, balance sheet checks, 3CD clauses 31 and 44 | Partly: red flags on bank entries only |
+| Audit reports: trial balance, TDS/TCS working, cash limits, journal scrutiny, variance, balance sheet checks, 3CD clauses 31 and 44 | Built (`plugins/audit/`) |
 | GSTR-9 / 9C working from the year's returns | Not built |
 | Share accounting: contract notes to FIFO gains and vouchers | Not built |
 | 26AS / AIS / TIS party-wise Excel | Not built |
@@ -140,4 +149,4 @@ Made by using CAtool 0.9.18 normally (its screens only). Nothing of its code or 
 
 ## Next
 
-Audit reports, GSTR-9/9C, 26AS/AIS reading, share accounting, then ROC, on BaseCompliancePlugin.
+GSTR-9/9C, 26AS/AIS reading, share accounting, then ROC, on BaseCompliancePlugin.
