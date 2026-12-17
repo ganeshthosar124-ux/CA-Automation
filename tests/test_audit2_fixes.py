@@ -167,3 +167,45 @@ def test_a3_line_set_by_hand_is_never_bulk_approved_and_needs_a_second_person(tm
     assert workflow.approve(conn, [a], MANAGER) == 1          # a second person can
     workflow.set_ledger(conn, b, "Mehta Enterprises", actor="ravi")
     assert workflow.approve(conn, [b], PARTNER) == 1          # staff prepared, partner approves: normal flow
+
+
+# ---------------------------------------------------------------- A5 transfer pair when Tally refuses the Contra
+def test_a5_transfer_partner_not_marked_posted_when_contra_is_refused(tmp_path, vault, monkeypatch):
+    import threading
+    from http.server import HTTPServer
+
+    from caoffice.tally_connector.client import ImportResult, TallyClient
+    from tests.test_books import FakeTally
+
+    FakeTally.reset()
+    server = HTTPServer(("127.0.0.1", 0), FakeTally)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    tally = TallyClient(f"http://127.0.0.1:{server.server_port}")
+    try:
+        conn = db.connect(tmp_path / "t.db")
+        cid = workflow.add_client(conn, vault, "T", "Demo Pvt Ltd")
+        workflow.sync_ledgers(conn, tally, cid)
+        hdfc = b"Opening Balance,10000.00\nDate,Narration,Debit,Credit,Balance\n07/09/2026,TRF TO SBI,10000.00,,0.00\n"
+        sbi = b"Opening Balance,0.00\nDate,Narration,Debit,Credit,Balance\n08/09/2026,TRF FROM HDFC,,10000.00,10000.00\n"
+        a, _ = workflow.import_statement(conn, vault, None, cid, "HDFC Bank", "h.csv", hdfc)
+        b, _ = workflow.import_statement(conn, vault, None, cid, "SBI Current", "s.csv", sbi)
+        ta = conn.execute("SELECT id FROM transactions WHERE statement_id = ?", (a,)).fetchone()[0]
+        tb = conn.execute("SELECT id FROM transactions WHERE statement_id = ?", (b,)).fetchone()[0]
+        workflow.set_ledger(conn, ta, "SBI Current", actor="ravi")
+        workflow.set_ledger(conn, tb, "HDFC Bank", actor="ravi")
+        workflow.approve(conn, [ta, tb], PARTNER)
+        FakeTally.openings = {"HDFC Bank": -10000.0, "SBI Current": 0.0}
+        real = TallyClient.import_vouchers
+        monkeypatch.setattr(TallyClient, "import_vouchers",
+                            lambda self, company, vouchers: ImportResult(0, 0, 1, ["Voucher date is out of range"]))
+        workflow.post_approved(conn, tally, cid, PARTNER)
+        st = {r["id"]: r["status"] for r in conn.execute("SELECT id, status FROM transactions WHERE id IN (?, ?)", (ta, tb))}
+        assert st == {ta: "approved", tb: "approved"}           # neither side shows posted with nothing in Tally
+        monkeypatch.setattr(TallyClient, "import_vouchers", real)
+        before = len(FakeTally.vouchers)
+        workflow.post_approved(conn, tally, cid, PARTNER)
+        assert len(FakeTally.vouchers) - before == 1
+        st = {r["id"]: r["status"] for r in conn.execute("SELECT id, status FROM transactions WHERE id IN (?, ?)", (ta, tb))}
+        assert st == {ta: "posted", tb: "posted"}
+    finally:
+        server.shutdown()

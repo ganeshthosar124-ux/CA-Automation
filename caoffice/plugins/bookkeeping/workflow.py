@@ -671,17 +671,8 @@ def post_approved(conn: sqlite3.Connection, tally: TallyClient, client_id: int, 
     sent: list[int] = []
     pairs = transfer_pairs(conn, client_id, rows)
     for r in rows:
-        partner_line = pairs.get(r["id"])
-        if partner_line is not None:
-            # Own-account transfer: the other bank's line carries the one Contra voucher.
-            conn.execute("UPDATE transactions SET status = 'posted', paired_with = ?, posted_at = ?, "
-                         "tally_result = ? WHERE id = ?",
-                         (partner_line, now, f"Transfer: one Contra voucher is posted from line {partner_line}",
-                          r["id"]))
-            log(conn, actor, "TRANSFER_PAIRED", entity_type="transaction", entity_id=r["id"],
-                new={"paired_with": partner_line})
-            conn.commit()
-            continue
+        if r["id"] in pairs:
+            continue        # own-account transfer: the other bank's line carries the one Contra (see below)
         tag = voucher_tag(r)
         if tag in already:          # in Tally from an earlier run that stopped half-way: never post twice
             tv = already[tag]
@@ -702,6 +693,24 @@ def post_approved(conn: sqlite3.Connection, tally: TallyClient, client_id: int, 
             conn.execute("UPDATE transactions SET tally_result = ? WHERE id = ?", (msg, r["id"]))
             total.errors += 1
             total.messages.append(f"Line {r['id']}: {msg}")
+
+    # Own-account transfers (audit fix A5): the second bank's line is marked posted only once the Contra
+    # from its partner line is really in Tally. If that Contra was refused, the line stays approved and
+    # is tried again with its partner on the next post.
+    for skip_id, partner_line in pairs.items():
+        partner = conn.execute("SELECT status FROM transactions WHERE id = ?", (partner_line,)).fetchone()
+        if partner is not None and partner["status"] in ("posted", "query_sent", "answered", "cleared"):
+            conn.execute("UPDATE transactions SET status = 'posted', paired_with = ?, posted_at = ?, "
+                         "tally_result = ? WHERE id = ?",
+                         (partner_line, now, f"Transfer: one Contra voucher is posted from line {partner_line}",
+                          skip_id))
+            log(conn, actor, "TRANSFER_PAIRED", entity_type="transaction", entity_id=skip_id,
+                new={"paired_with": partner_line})
+        else:
+            conn.execute("UPDATE transactions SET tally_result = ? WHERE id = ?",
+                         (f"Transfer: waiting for the Contra voucher from line {partner_line}, "
+                          "which Tally has not accepted yet", skip_id))
+        conn.commit()
 
     # Post-sync read-back: every line we sent must be found in Tally by its key.
     if sent:
