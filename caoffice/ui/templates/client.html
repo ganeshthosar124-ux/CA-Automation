@@ -95,8 +95,8 @@ up to Rs <input name="payments_max" value="{{ '%.0f'|format(client.payments_max)
 {% else %}
 <form method="post" action="/client/{{ client.id }}/review"><input type="hidden" name="csrf" value="{{ csrf }}">
 <table><tr>{% if tab=='review' %}<th></th>{% endif %}<th>Date</th><th>Bank</th><th>Narration</th><th class="num">Paid out</th><th class="num">Received</th><th>Ledger</th><th>Type</th><th>How</th><th>Why</th>{% if tab in ('posted','approved') %}<th>Tally</th>{% endif %}</tr>
-{% for r in rows %}<tr class="{{ 'attn' if tab=='review' and needs_person(r) }}">
-{% if tab=='review' %}<td><input type="checkbox" name="sel" value="{{ r.id }}" {{ '' if needs_person(r) else 'checked' }}></td>{% endif %}
+{% for r in rows %}<tr class="{{ 'attn' if tab=='review' and r.id not in bulk_ids }}">
+{% if tab=='review' %}<td><input type="checkbox" name="sel" value="{{ r.id }}" {{ 'checked' if r.id in bulk_ids else '' }}></td>{% endif %}
 <td>{{ r.txn_date }}</td><td class="small">{{ r.bank_ledger }}</td><td>{{ r.narration }}</td>
 <td class="num">{{ '%.2f'|format(r.debit) if r.debit }}</td><td class="num">{{ '%.2f'|format(r.credit) if r.credit }}</td>
 <td>{% if tab=='review' %}<input name="ledger_{{ r.id }}" value="{{ r.ledger or '' }}" list="ledgers" size="28">{% else %}{{ r.ledger }}{% endif %}</td>
@@ -108,7 +108,7 @@ up to Rs <input name="payments_max" value="{{ '%.0f'|format(client.payments_max)
 {% if tab=='review' and rows %}<p class="row">
 <button name="action" value="save" class="secondary">Save changes</button>
 {% if me.can('approve') %}<button name="action" value="approve_selected">Approve ticked</button>
-<button name="action" value="approve_confident" class="secondary">Approve only high-confidence lines</button>{% else %}<span class="small muted">A partner approves these.</span>{% endif %}
+<button name="action" value="approve_confident" class="secondary">Approve lines matched by past entries</button>{% else %}<span class="small muted">A partner approves these.</span>{% endif %}
 <span class="small muted">Yellow rows are large amounts or below 90% confidence: check them yourself.</span></p>{% endif %}
 </form>
 {% if tab=='approved' and rows and me.can('post') %}<div class="row"><form method="post" action="/client/{{ client.id }}/post"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Post {{ rows|length }} approved line(s) to Tally</button></form>

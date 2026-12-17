@@ -71,6 +71,9 @@ class Settings:
     suspense_ledger: str = field(default_factory=lambda: _env("SUSPENSE_LEDGER", "Suspense Account"))
     min_confidence: float = field(default_factory=lambda: float(_env("MIN_CONFIDENCE", "0.85")))
     review_above_amount: float = field(default_factory=lambda: float(_env("REVIEW_ABOVE_AMOUNT", "100000")))
+    # Audit fix A3: the person who set a ledger by hand cannot also approve that line (maker-checker).
+    # A one-person office can turn this off with SECOND_PERSON_APPROVAL=0 (it is then logged on every approval).
+    second_person_approval: bool = field(default_factory=lambda: _env("SECOND_PERSON_APPROVAL", "1") != "0")
 
     @property
     def db_path(self) -> Path:

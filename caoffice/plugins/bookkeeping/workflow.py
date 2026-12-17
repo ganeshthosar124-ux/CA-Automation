@@ -507,7 +507,8 @@ def classify_statement(conn: sqlite3.Connection, llm: Optional[LLM], statement_i
     for txn_id, p in proposals.items():
         conn.execute(
             """UPDATE transactions SET ledger = ?, voucher_type = ?, confidence = ?, reason = ?,
-                   source = ?, in_suspense = ?, needs_client_query = ?, draft_question = ? WHERE id = ?""",
+                   source = ?, in_suspense = ?, needs_client_query = ?, draft_question = ?,
+                   ledger_set_by = NULL WHERE id = ?""",
             (p.ledger, p.voucher_type, p.confidence, p.reason, p.source, int(p.in_suspense),
              int(p.needs_client_query), p.draft_question or None, txn_id),
         )
@@ -524,6 +525,32 @@ def needs_person(txn: sqlite3.Row) -> bool:
     return amount >= settings.review_above_amount or (txn["confidence"] or 0) < 0.9
 
 
+POLICY_REASON = "Small UPI "      # reasons written by the small-receipts / small-payments policies
+
+
+def bulk_approvable(conn: sqlite3.Connection, txn: sqlite3.Row) -> bool:
+    """Audit fix A3: what 'Approve confident' may approve in one press. Only lines matched by the client's
+    own past entries or a fixed bank entry, under the amount limit, at 90% or more. Never a ledger a
+    person typed (that needs a second person), an AI guess, a policy line, a Suspense line, or a line
+    with an open red flag (TDS, 269ST, duplicate...). Those are approved one by one."""
+    if needs_person(txn) or txn["source"] != "rule" or txn["in_suspense"]:
+        return False
+    if (txn["reason"] or "").startswith(POLICY_REASON):
+        return False
+    return conn.execute("SELECT 1 FROM audit_flags WHERE transaction_id = ? AND status = 'open'",
+                        (txn["id"],)).fetchone() is None
+
+
+def set_by_same_person(conn: sqlite3.Connection, txn_ids: list[int], actor: str) -> list[int]:
+    """Lines whose ledger this same person set by hand: they need another approver (audit fix A3)."""
+    if not settings.second_person_approval or not txn_ids:
+        return []
+    marks = ",".join("?" * len(txn_ids))
+    return [r[0] for r in conn.execute(
+        f"SELECT id FROM transactions WHERE id IN ({marks}) AND status = 'needs_review' AND ledger_set_by = ?",
+        (*txn_ids, actor))]
+
+
 def set_ledger(conn: sqlite3.Connection, txn_id: int, ledger: str, actor: str = "staff") -> None:
     txn = conn.execute("SELECT * FROM transactions WHERE id = ?", (txn_id,)).fetchone()
     if txn is None:
@@ -538,8 +565,8 @@ def set_ledger(conn: sqlite3.Connection, txn_id: int, ledger: str, actor: str = 
     vtype = classify.voucher_type_for(txn["debit"], ledger, ledgers)
     conn.execute(
         """UPDATE transactions SET ledger = ?, voucher_type = ?, in_suspense = ?, source = 'staff',
-               confidence = 1.0, reason = 'Set by staff' WHERE id = ?""",
-        (ledger, vtype, int(in_suspense), txn_id))
+               confidence = 1.0, reason = 'Set by staff', ledger_set_by = ? WHERE id = ?""",
+        (ledger, vtype, int(in_suspense), actor, txn_id))
     if not in_suspense:
         classify.learn_from_staff(conn, txn["client_id"], txn["narration"], txn["debit"] > 0, ledger)
     log(conn, actor, "set_ledger", {"txn_id": txn_id, "ledger": ledger, "bank": st["bank_ledger"]})
@@ -552,14 +579,20 @@ def _require(user, permission: str) -> str:
 
 
 def approve(conn: sqlite3.Connection, txn_ids: list[int], user) -> int:
+    """Approve lines for posting. A line whose ledger this same person set by hand is left for another
+    approver (audit fix A3); set_by_same_person() tells the screen which ones."""
     actor = _require(user, "approve")
+    own = set(set_by_same_person(conn, txn_ids, actor))
     n = 0
     for txn_id in txn_ids:
+        if txn_id in own:
+            continue
         n += conn.execute(
             "UPDATE transactions SET status = 'approved', approved_by = ? "
             "WHERE id = ? AND status = 'needs_review' AND ledger IS NOT NULL",
             (actor, txn_id)).rowcount
-    log(conn, actor, "approve", {"count": n, "ids": txn_ids})
+    log(conn, actor, "approve", {"count": n, "ids": txn_ids, "left_for_second_person": sorted(own),
+                                 "second_person_rule": settings.second_person_approval})
     return n
 
 

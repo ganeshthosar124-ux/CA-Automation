@@ -121,3 +121,49 @@ def test_a2_a6_held_statement_overlapping_an_earlier_one_can_pass_check_again(tm
     st = {r["status"]: r["n"] for r in conn.execute(
         "SELECT status, COUNT(*) n FROM transactions WHERE statement_id = ? GROUP BY status", (sid1,))}
     assert st == {"duplicate": 1, "needs_review": 2}
+
+
+# ---------------------------------------------------------------- A3 'Approve confident' and second person
+def _review_lines(tmp_path, vault):
+    conn, cid = _client(tmp_path, vault)
+    for n, p in (("Rajesh Traders", "Sundry Creditors"), ("Mehta Enterprises", "Sundry Debtors"),
+                 ("Bank Charges", "Indirect Expenses"), ("Sales", "Sales Accounts")):
+        conn.execute("INSERT INTO ledgers (client_id, name, parent) VALUES (?, ?, ?)", (cid, n, p))
+    sid, d = workflow.import_statement(conn, vault, None, cid, "HDFC Bank", "s.xlsx", _xlsx(tmp_path, "s.xlsx", ROWS))
+    assert d.passed
+    ids = [r[0] for r in conn.execute("SELECT id FROM transactions WHERE statement_id = ? ORDER BY id", (sid,))]
+    return conn, cid, ids
+
+
+def _set(conn, tid, **cols):
+    conn.execute(f"UPDATE transactions SET {', '.join(k + ' = ?' for k in cols)} WHERE id = ?", (*cols.values(), tid))
+
+
+def _bulk(conn, cid):
+    return [r["id"] for r in conn.execute("SELECT * FROM transactions WHERE client_id = ? AND status = 'needs_review'",
+                                          (cid,)).fetchall() if workflow.bulk_approvable(conn, r)]
+
+
+def test_a3_approve_confident_takes_only_rule_lines_without_red_flags(tmp_path, vault):
+    conn, cid, (a, b, c) = _review_lines(tmp_path, vault)
+    _set(conn, a, ledger="Rajesh Traders", voucher_type="Payment", confidence=0.97, source="rule",
+         reason="Same party posted to this ledger 5 time(s) before")
+    _set(conn, b, ledger="Mehta Enterprises", voucher_type="Receipt", confidence=0.95, source="ai", reason="named")
+    _set(conn, c, ledger="Bank Charges", voucher_type="Payment", confidence=0.95, source="rule", reason="bank")
+    assert _bulk(conn, cid) == [a, c]
+    conn.execute("INSERT INTO audit_flags (transaction_id, code, detail, level) VALUES (?, 'FLAG_TDS_CHECK', 'x', "
+                 "'potential')", (a,))
+    assert _bulk(conn, cid) == [c]
+    _set(conn, c, reason="Small UPI payment (up to Rs 2,000): client's small-payments policy")
+    assert _bulk(conn, cid) == []
+
+
+def test_a3_line_set_by_hand_is_never_bulk_approved_and_needs_a_second_person(tmp_path, vault):
+    conn, cid, (a, b, c) = _review_lines(tmp_path, vault)
+    workflow.set_ledger(conn, a, "Rajesh Traders", actor="ganesh")
+    assert a not in _bulk(conn, cid)
+    assert workflow.set_by_same_person(conn, [a], "ganesh") == [a]
+    assert workflow.approve(conn, [a], PARTNER) == 0          # ganesh set it, ganesh cannot approve it
+    assert workflow.approve(conn, [a], MANAGER) == 1          # a second person can
+    workflow.set_ledger(conn, b, "Mehta Enterprises", actor="ravi")
+    assert workflow.approve(conn, [b], PARTNER) == 1          # staff prepared, partner approves: normal flow

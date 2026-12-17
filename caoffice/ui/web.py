@@ -414,12 +414,13 @@ def client_page(request: Request, cid: int, tab: str = "review", ctx: Ctx = Depe
             "JOIN transactions t ON t.id = f.transaction_id WHERE t.client_id = ? AND f.status = 'open' "
             "ORDER BY t.txn_date, f.code", (cid,)).fetchall()
         counts["flags"] = len(flag_rows)
+        bulk_ids = {r["id"] for r in rows if r["status"] == "needs_review" and workflow.bulk_approvable(conn, r)}
         flags_by_txn: dict[int, list[str]] = {}
         for f in flag_rows:
             flags_by_txn.setdefault(f["transaction_id"], []).append(audit_engine.FLAG_NAMES.get(f["code"], f["code"]))
     banks = [l for l in ledgers if l.parent.lower() in BANK_GROUPS]
     return page(request, "client.html", ctx, client=client, ledgers=ledgers, banks=banks, rows=rows, tab=tab,
-                counts=counts, statements=stmts, waiting=waiting, needs_person=workflow.needs_person,
+                counts=counts, statements=stmts, waiting=waiting, needs_person=workflow.needs_person, bulk_ids=bulk_ids,
                 suspense_ledger=settings.suspense_ledger, flag_rows=flag_rows, flags_by_txn=flags_by_txn,
                 flag_names=audit_engine.FLAG_NAMES)
 
@@ -536,14 +537,19 @@ async def review(request: Request, cid: int, ctx: Ctx = Depends(require("prepare
         if action == "approve_selected":
             ids = [i for i in selected if conn.execute(
                 "SELECT 1 FROM transactions WHERE id = ? AND client_id = ?", (i, cid)).fetchone()]
+            own = workflow.set_by_same_person(conn, ids, ctx.actor)
             n = workflow.approve(conn, ids, ctx.user)
-            return flash(f"/client/{cid}", f"{changed} changed, {n} approved.")
+            msg = f"{changed} changed, {n} approved."
+            if own:
+                msg += f" {len(own)} line(s) whose ledger you set yourself need another partner or manager to approve."
+            return flash(f"/client/{cid}", msg)
         if action == "approve_confident":
             ids = [r["id"] for r in conn.execute(
-                "SELECT * FROM transactions WHERE client_id = ? AND status = 'needs_review'", (cid,))
-                if not workflow.needs_person(r)]
+                "SELECT * FROM transactions WHERE client_id = ? AND status = 'needs_review'", (cid,)).fetchall()
+                if workflow.bulk_approvable(conn, r)]
             n = workflow.approve(conn, ids, ctx.user)
-            return flash(f"/client/{cid}", f"{n} high-confidence lines approved. Check the rest one by one.")
+            return flash(f"/client/{cid}", f"{n} lines matched by past entries or bank rules approved. Lines set by "
+                         "hand, AI suggestions, policy lines and lines with red flags are checked one by one.")
     return flash(f"/client/{cid}", f"{changed} change(s) saved.")
 
 
